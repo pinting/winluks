@@ -764,41 +764,47 @@ static void query_lower(wl_volume* vol) {
     }
 }
 
-// Opens the underlying volume a second time through its file system (RAW for a
-// LUKS container) and locks it, so nobody else can write to the ciphertext,
-// format it or run chkdsk on it while it is unlocked.
+/* Makes the underlying device ours alone with an exclusive (share-nothing) open. That
+ * mounts RAW on it, so every other open that could read or write data fails with a
+ * sharing violation, and a format or "diskpart clean" can't lock it.
+ *
+ * Not FSCTL_LOCK_VOLUME: when a locked RAW handle is closed, RAW reports the unlock with
+ * a synchronous IoReportTargetDeviceChange, which deadlocks if the close happens during
+ * PnP query-remove processing (safe removal of the disk). */
 static NTSTATUS lock_lower(wl_volume* vol) {
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
-    NTSTATUS Status;
-    HANDLE h;
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    HANDLE h = NULL;
+    ACCESS_MASK access = vol->readonly ? (GENERIC_READ | SYNCHRONIZE) : (GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE);
     int i;
 
     InitializeObjectAttributes(&oa, &vol->lower_path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
 
-    Status = ZwCreateFile(&h, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                          FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    if (Status == STATUS_MEDIA_WRITE_PROTECTED || Status == STATUS_ACCESS_DENIED)
-        Status = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                              FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-
-    if (!NT_SUCCESS(Status)) {
-        LOG("volume %lu: opening the underlying device returned %08lx\n", vol->number, Status);
-        return Status;
-    }
-
     for (i = 0; i < LOCK_RETRIES; i++) {
-        Status = ZwFsControlFile(h, NULL, NULL, NULL, &iosb, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
-        if (NT_SUCCESS(Status))
+        Status = ZwCreateFile(&h, access, &oa, &iosb, NULL, 0, 0, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+
+        if ((Status == STATUS_MEDIA_WRITE_PROTECTED || Status == STATUS_ACCESS_DENIED) && access & GENERIC_WRITE) {
+            access = GENERIC_READ | SYNCHRONIZE;
+            i--;
+            continue;
+        }
+
+        // someone else has it open (the shell, an indexer, a previous user of the disk): wait a bit
+        if (Status != STATUS_SHARING_VIOLATION)
             break;
 
         sleep_ms(LOCK_RETRY_MS);
     }
 
     if (!NT_SUCCESS(Status)) {
-        LOG("volume %lu: locking the underlying device returned %08lx\n", vol->number, Status);
-        ZwClose(h);
-        return STATUS_DEVICE_BUSY;
+        LOG("volume %lu: opening the underlying device exclusively returned %08lx\n", vol->number, Status);
+        return Status == STATUS_SHARING_VIOLATION ? STATUS_DEVICE_BUSY : Status;
+    }
+
+    if (!(access & GENERIC_WRITE) && !vol->readonly) {
+        LOG("volume %lu: the underlying device is write-protected: opening read-only\n", vol->number);
+        vol->readonly = true;
     }
 
     vol->lock_handle = h;

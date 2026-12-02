@@ -34,7 +34,7 @@ online reencryption, `dm-integrity`, booting Windows from LUKS, TPM/FIDO tokens.
   └───────┬─────────────────────────────────────────┘
           │  ciphertext I/O at payload_offset + x, our own IRPs
   \Device\HarddiskVolume<M>  or  \Device\Harddisk<D>\Partition0 (whole disk)
-          │   (the underlying volume stays locked through RAW for exclusivity)
+          │   (the underlying device stays opened exclusively for the volume's lifetime)
         disk.sys / storport ...
 ```
 
@@ -87,10 +87,13 @@ completes. Keys are wiped at close.
    the CLI) and the ABI version.
 2. `IoGetDeviceObjectPointer(path, FILE_READ_ATTRIBUTES)` gives a *direct device open*
    (no file system mount) for the data path.
-3. Exclusivity, unless `NO_LOCK`: `ZwCreateFile` the same path for read and write (RAW
-   mounts on it) and `FSCTL_LOCK_VOLUME`, retrying for up to 5 s. The handle is held
-   for the volume's lifetime. While it is held, nobody else can open the ciphertext
-   volume, format it or run chkdsk on it.
+3. Exclusivity, unless `NO_LOCK`: `ZwCreateFile` the same path for read and write with
+   no sharing (RAW mounts on it), retrying sharing violations for up to 5 s. The handle
+   is held for the volume's lifetime. While it is held, nobody else can open the
+   ciphertext volume, format it or run chkdsk on it. *(Implementation note: the first
+   version used `FSCTL_LOCK_VOLUME` on that handle. Closing a locked RAW handle makes RAW
+   report the unlock with a synchronous `IoReportTargetDeviceChange`, which deadlocked
+   when the close ran inside PnP query-remove processing, i.e. on "Safely remove".)*
 4. Query the length (`IOCTL_DISK_GET_LENGTH_INFO`), the logical and physical sector
    sizes (`IOCTL_STORAGE_QUERY_PROPERTY` access alignment, falling back to geometry),
    writability, removability and TRIM support.
@@ -160,7 +163,10 @@ around the encryption. Layout IOCTLs and firmware IOCTLs are refused as well.
 * **Close.** The volume is marked *closing* and opens it never sees are refused.
   The driver opens the volume and sends `FSCTL_LOCK_VOLUME`. If files are open this
   fails with `STATUS_DEVICE_BUSY`, unless `FORCE` is set. Then `FSCTL_DISMOUNT_VOLUME`
-  and `IOCTL_MOUNTMGR_DELETE_POINTS`. The *dead* state makes all further I/O fail.
+  and `IOCTL_MOUNTMGR_DELETE_POINTS`. The mount manager must still be able to open the
+  volume and query its name and unique ID at this point (otherwise the drive letter
+  dangles and the mount manager's reference pins the driver image after unload).
+  The *dead* state makes all further I/O fail.
   Then `IoDeleteDevice`, so new opens fail with no-such-device. The lock handle is
   closed, the rundown is waited for, the lower references are released, and the key
   and buffers are wiped and freed.
