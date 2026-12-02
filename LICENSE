@@ -28,6 +28,22 @@ Acknowledgements
   neither cryptsetup's nor Linux's licence applies to it.
 
 
+Third-party code included
+-------------------------
+
+* src/common/sha256.c - SHA-256 by Alain Mosnier (https://github.com/amosnier/sha-2,
+  commit 61555d4); modified. Unlicense (public domain dedication).
+
+* src/common/luks_crypto.c, function sbox_circuit() - the bit-sliced AES S-box circuit of
+  Boyar and Peralta as implemented in BearSSL (https://www.bearssl.org/,
+  src/symcipher/aes_ct64.c). MIT licence, Copyright (c) 2016 Thomas Pornin; the notice is
+  in the source file.
+
+* src/lib/argon2/ - the Argon2 reference implementation
+  (https://github.com/P-H-C/phc-winner-argon2). CC0-1.0 or Apache-2.0, at your option; see
+  src/lib/argon2/LICENSE.
+
+
 ===============================================================================
 
                   GNU LESSER GENERAL PUBLIC LICENSE

@@ -1,0 +1,175 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Copyright (C) 2026 Dénes Tornyi */
+
+/* winluks.sys internals. */
+
+#pragma once
+
+#include <ntifs.h>
+#include <ntddk.h>
+#include <ntdddisk.h>
+#include <ntddstor.h>
+#include <ntddvol.h>
+#include <mountdev.h>
+#include <mountmgr.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include "winluks_ioctl.h"
+#include "luks_crypto.h"
+
+#define WINLUKS_VERSION_MAJOR   0
+#define WINLUKS_VERSION_MINOR   1
+#define WINLUKS_VERSION_PATCH   0
+
+#define WL_TAG                  0x6b756c57  // "Wluk"
+
+#define WL_TYPE_CONTROL         0x4c43574c  // "LWCL"
+#define WL_TYPE_VOLUME          0x4f56574c  // "LWVO"
+
+#define WL_MAX_WORKERS          8
+#define WL_SLOTS                2           // write pipelining depth per worker
+#define WL_CHUNK                (256 * 1024)
+#define WL_LOG_SIZE             (64 * 1024)
+
+#ifndef MdlMappingNoExecute
+#define MdlMappingNoExecute     0x40000000
+#endif
+
+#define UNUSED(x) (void)(x)
+
+// MinGW's ntddk.h spells this with an MSVC-only integer suffix
+#define WL_XSTATE_MASK_LEGACY   3ULL
+
+#ifndef IOCTL_VOLUME_IS_DYNAMIC
+#define IOCTL_VOLUME_IS_DYNAMIC     CTL_CODE(IOCTL_VOLUME_BASE, 18, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
+#ifndef IOCTL_VOLUME_POST_ONLINE
+#define IOCTL_VOLUME_POST_ONLINE    CTL_CODE(IOCTL_VOLUME_BASE, 25, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#endif
+
+void wl_log(const char* fmt, ...);
+#define LOG(fmt, ...) wl_log("%s: " fmt, __func__, ##__VA_ARGS__)
+
+typedef struct _wl_worker wl_worker;
+
+typedef struct {
+    uint8_t* buf;               // WL_CHUNK bytes, non-paged
+    PMDL full_mdl;              // describes buf
+    PMDL part_mdl;              // partial MDL for one chunk
+    PIRP irp;                   // preallocated lower IRP
+    KEVENT done;
+    IO_STATUS_BLOCK iosb;
+    bool busy;
+    uint64_t offset;            // lower offset of the I/O in flight
+    ULONG length;
+} wl_slot;
+
+typedef struct _wl_volume wl_volume;
+
+struct _wl_worker {
+    wl_volume* vol;
+    PKTHREAD thread;
+    wl_slot slot[WL_SLOTS];
+};
+
+struct _wl_volume {
+    ULONG type;                 // WL_TYPE_VOLUME
+    LIST_ENTRY list_entry;      // in wl_globals.volumes
+    PDEVICE_OBJECT devobj;
+    ULONG number;
+    volatile LONG state;        // WINLUKS_STATE_*
+    EX_RUNDOWN_REF rundown;     // held by every IRP in flight
+    volatile LONG teardown_started;
+
+    // underlying device
+    UNICODE_STRING lower_path;
+    PFILE_OBJECT lower_fo;      // direct device open (no file system); referenced
+    PDEVICE_OBJECT lower_dev;   // top of the lower stack (IoGetRelatedDeviceObject)
+    PDEVICE_OBJECT lower_base;  // lower_fo->DeviceObject, for duplicate detection
+    HANDLE lock_handle;         // locked RAW volume handle (exclusivity), or NULL
+    PVOID pnp_notify;
+    uint64_t lower_length;
+    ULONG lower_sector_size;
+    ULONG lower_phys_sector_size;
+    bool lower_trim;
+    bool lower_no_seek_penalty_known, lower_no_seek_penalty;
+
+    // geometry
+    uint64_t payload_offset;    // bytes
+    uint64_t length;            // bytes exposed
+    uint64_t iv_tweak;          // 512-byte units
+    ULONG sector_size;          // logical sector size we expose
+    ULONG phys_sector_size;
+    ULONG enc_sector_size;
+
+    // LUKS
+    uint8_t uuid[16];
+    uint32_t luks_version;
+    uint32_t cipher, mode, key_bits;
+    bool iv32;
+    luks_crypto_ctx* crypto;    // non-paged
+    bool hw_aes;
+
+    // flags
+    bool readonly;
+    bool discards;
+    bool removable;
+    bool detached_header;
+
+    WCHAR devname_buf[WINLUKS_MAX_DEVNAME];
+    UNICODE_STRING devname;
+    uint8_t unique_id[24];      // "WINLUKS:" + uuid
+
+    // workers
+    KSPIN_LOCK queue_lock;
+    LIST_ENTRY queue;
+    KSEMAPHORE queue_sem;
+    volatile LONG quit;
+    ULONG num_workers;
+    wl_worker workers[WL_MAX_WORKERS];
+
+    // statistics
+    volatile LONG64 reads, writes, flushes, errors, bytes_read, bytes_written;
+};
+
+typedef struct {
+    ULONG type;                 // WL_TYPE_CONTROL
+} wl_control_ext;
+
+typedef struct {
+    PDRIVER_OBJECT drvobj;
+    PDEVICE_OBJECT ctldev;
+    ERESOURCE lock;             // protects volumes / num_volumes
+    LIST_ENTRY volumes;
+    ULONG num_volumes;
+    volatile LONG next_number;
+    EX_RUNDOWN_REF ctl_rundown; // held by control IOCTLs in progress
+    bool hw_aes;
+    bool selftest_ok;
+    volatile LONG shutting_down;
+    UNICODE_STRING link_name;
+    PDRIVER_UNLOAD unload;
+} wl_globals;
+
+extern wl_globals wl;
+
+// main.c
+NTSTATUS wl_complete(PIRP Irp, NTSTATUS Status, ULONG_PTR information);
+void wl_update_unload(void);
+
+// volume.c
+NTSTATUS wl_ioctl_open(PIRP Irp);
+NTSTATUS wl_ioctl_close(PIRP Irp);
+NTSTATUS wl_ioctl_list(PIRP Irp);
+NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_callback);
+void wl_close_all(bool force);
+void wl_flush_all_lower(void);
+NTSTATUS wl_lower_ioctl(wl_volume* vol, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen, ULONG_PTR* ret_len);
+NTSTATUS wl_lower_sync_io(wl_volume* vol, UCHAR major, uint64_t offset, ULONG length, PMDL mdl, PIRP irp, UCHAR sl_flags);
+void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only);
+
+// io.c
+NTSTATUS wl_start_workers(wl_volume* vol);
+void wl_stop_workers(wl_volume* vol);
+NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp);
+void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t* in, uint8_t* out, ULONG len);
