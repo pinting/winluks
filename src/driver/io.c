@@ -859,7 +859,11 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
     void* buf = Irp->AssociatedIrp.SystemBuffer;
     NTSTATUS Status;
 
-    if (vol->state == WINLUKS_STATE_DEAD)
+    // the mount manager identifies us by name and unique ID, also while we're being deleted
+    if (vol->state == WINLUKS_STATE_DEAD && code != IOCTL_MOUNTDEV_QUERY_DEVICE_NAME && code != IOCTL_MOUNTDEV_QUERY_UNIQUE_ID &&
+        code != IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME && code != IOCTL_MOUNTDEV_QUERY_STABLE_GUID &&
+        code != IOCTL_MOUNTDEV_LINK_CREATED && code != IOCTL_MOUNTDEV_LINK_DELETED && code != WL_IOCTL_MOUNTDEV_LINK_CREATED_RW &&
+        code != WL_IOCTL_MOUNTDEV_LINK_DELETED_RW)
         return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
 
     switch (code) {
@@ -902,6 +906,8 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
 
         case IOCTL_MOUNTDEV_LINK_CREATED:
         case IOCTL_MOUNTDEV_LINK_DELETED:
+        case WL_IOCTL_MOUNTDEV_LINK_CREATED_RW:
+        case WL_IOCTL_MOUNTDEV_LINK_DELETED_RW:
             return wl_complete(Irp, STATUS_SUCCESS, 0);
 
         // ---- disk ----
@@ -1076,7 +1082,10 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
 
     switch (IrpSp->MajorFunction) {
         case IRP_MJ_CREATE:
-            return wl_complete(Irp, vol->state == WINLUKS_STATE_ACTIVE ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE, 0);
+            /* Allowed in every state: during teardown the mount manager must still be able to
+             * open us (a direct device open) to find our mount points. Nothing can mount any
+             * more (VPB_LOCKED), and reads and writes fail once we aren't active. */
+            return wl_complete(Irp, STATUS_SUCCESS, 0);
 
         case IRP_MJ_CLEANUP:
         case IRP_MJ_CLOSE:

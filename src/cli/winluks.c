@@ -406,7 +406,7 @@ static int cmd_status(void) {
         printf("  device:       %ls\n", (const WCHAR*)v->device_name);
         printf("  underlying:   %ls\n", (const WCHAR*)v->underlying);
         printf("  LUKS:         LUKS%u, UUID %s\n", v->luks_version, uuid);
-        printf("  cipher:       aes-%s, %u-bit key, %u-byte encryption sectors%s\n", mode_name(v->mode), v->key_bits,
+        printf("  cipher:       aes-%s (AES-%u), %u-byte encryption sectors%s\n", mode_name(v->mode), v->key_bits,
                v->enc_sector_size, (v->vflags & WINLUKS_VFLAG_HW_AES) ? ", AES-NI" : "");
         printf("  size:         %s (%llu bytes, %u-byte sectors), data at offset %llu\n", size, (unsigned long long)v->length,
                v->sector_size, (unsigned long long)v->payload_offset);
