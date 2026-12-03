@@ -42,6 +42,7 @@ typedef struct {
     uint64_t length;
     bool gpt;
     GUID gpt_type;
+    GUID gpt_id;                // the partition's own GUID (PARTUUID=)
     BYTE mbr_type;
     bool accessible;            // header could be read
     bool is_luks;

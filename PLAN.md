@@ -87,17 +87,26 @@ completes. Keys are wiped at close.
    the CLI) and the ABI version.
 2. `IoGetDeviceObjectPointer(path, FILE_READ_ATTRIBUTES)` gives a *direct device open*
    (no file system mount) for the data path.
-3. Exclusivity, unless `NO_LOCK`: `ZwCreateFile` the same path for read and write with
+3. Query the length (`IOCTL_DISK_GET_LENGTH_INFO`), the logical and physical sector
+   sizes (`IOCTL_STORAGE_QUERY_PROPERTY` access alignment, falling back to geometry),
+   writability, removability and TRIM support.
+4. Exclusivity, unless `NO_LOCK`: `ZwCreateFile` the same path for read and write with
    no sharing (RAW mounts on it), retrying sharing violations for up to 5 s. The handle
    is held for the volume's lifetime. While it is held, nobody else can open the
    ciphertext volume, format it or run chkdsk on it. *(Implementation note: the first
    version used `FSCTL_LOCK_VOLUME` on that handle. Closing a locked RAW handle makes RAW
    report the unlock with a synchronous `IoReportTargetDeviceChange`, which deadlocked
    when the close ran inside PnP query-remove processing, i.e. on "Safely remove".)*
-4. Query the length (`IOCTL_DISK_GET_LENGTH_INFO`), the logical and physical sector
-   sizes (`IOCTL_STORAGE_QUERY_PROPERTY` access alignment, falling back to geometry),
-   writability, removability and TRIM support.
-5. Read sector 0 and check the LUKS magic and UUID.
+   The exclusive handle's file object must refer to the device of step 2: the name is
+   resolved twice, and a name rebound in between (a disk removed and another one given
+   its number) would otherwise lock one device and write to another
+   (`STATUS_MEDIA_CHANGED`).
+5. Identity, checked only now that nothing else can change the device: read the header
+   location through the data path and check the LUKS magic, version and UUID. With a
+   detached header the device has nothing to compare against, so instead it must not start
+   with a partition table, a file system, BitLocker or another container's LUKS header
+   (`common/luks_foreign.c`, shared with the CLI, which checks first and explains). Disk
+   numbers change as disks come and go, so a stale `diskN` must never reach a write.
 6. Run a known-answer test of the crypto context: encrypt then decrypt a test sector
    with the real key schedule, in both the software and the AES-NI paths.
 7. Volume logical sector = max(encryption sector, underlying logical sector). The file

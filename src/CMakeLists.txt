@@ -23,6 +23,7 @@ add_library(winluks SHARED
     driver/io.c
     common/luks_crypto.c
     common/luks_selftest.c
+    common/luks_foreign.c
     common/sha256.c)
 
 set_target_properties(winluks PROPERTIES PREFIX "" SUFFIX ".sys")
@@ -53,6 +54,7 @@ add_library(luks STATIC
     lib/luks_json.c
     lib/luks_util.c
     common/luks_crypto.c
+    common/luks_foreign.c
     common/sha256.c
     ${ARGON2_SRC})
 target_include_directories(luks PUBLIC ${COMMON_INC} ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/argon2)

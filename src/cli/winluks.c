@@ -4,6 +4,7 @@
 /* winluks.exe: the command-line front end. */
 
 #include "winapi.h"
+#include "luks_foreign.h"
 #include "luks_user.h"
 #include "luks_crypto.h"
 #include <stdio.h>
@@ -250,7 +251,8 @@ static void usage(void) {
             "  winluks version | log\n"
             "\n"
             "<device>: diskNpM (partition M of disk N), diskN (whole disk), \\\\.\\PhysicalDriveN,\n"
-            "          UUID=<luks uuid> or an NT device path.\n"
+            "          UUID=<luks uuid>, PARTUUID=<GPT partition GUID> or an NT device path.\n"
+            "          Disk numbers change when disks are added or removed: UUID= and PARTUUID= don't.\n"
             "exit codes: 0 ok, 1 usage, 2 wrong passphrase, 3 unsupported, 4 busy, 5 other error\n");
 }
 
@@ -761,6 +763,24 @@ static int cmd_open(int argc, WCHAR** argv) {
         goto end;
     have_dev = true;
 
+    /* A detached header can't tell whether the device is the right one; one that holds a
+     * partition table or a file system certainly isn't (disk numbers change when disks come
+     * and go). The driver checks this too. */
+    if (o.header && !_wgetenv(L"WINLUKS_TEST_SKIP_DEVICE_CHECK")) {
+        uint8_t probe[LUKS_FOREIGN_PROBE_BYTES];
+        size_t plen = dev.size < sizeof(probe) ? (size_t)(dev.size - dev.size % 512) : sizeof(probe);
+        const char* what;
+
+        if (plen >= 512 && wl_reader_read(&dev, 0, probe, plen) == 0 &&
+            (what = luks_foreign_signature(probe, plen, dev.sector, dev.size, hdr->uuid))) {
+            fprintf(stderr, "winluks: %ls holds %s, not the data of this container: wrong device? (Disk numbers "
+                    "change when disks are added or removed; PARTUUID=<partition GUID> names a GPT partition for good.)\n",
+                    o.device, what);
+            r = EXIT_UNSUPPORTED;
+            goto end;
+        }
+    }
+
     if (hdr->unsupported[0]) {
         fprintf(stderr, "winluks: unsupported LUKS container: %s\n", hdr->unsupported);
         r = EXIT_UNSUPPORTED;
@@ -897,7 +917,14 @@ static int cmd_open(int argc, WCHAR** argv) {
                 fprintf(stderr, "winluks: a container with this UUID is already open\n");
                 break;
             case ERROR_UNRECOGNIZED_VOLUME:
-                fprintf(stderr, "winluks: the driver didn't find the LUKS header it was told about\n");
+                if (o.header)
+                    fprintf(stderr, "winluks: the driver found a partition table, a file system or another container on %ls: "
+                            "it isn't the data of this container\n", nt_path);
+                else
+                    fprintf(stderr, "winluks: the driver didn't find the LUKS header it was told about\n");
+                break;
+            case ERROR_MEDIA_CHANGED:   // STATUS_MEDIA_CHANGED: the name now leads to another device
+                fprintf(stderr, "winluks: %ls changed while it was being opened (a disk added or removed?): try again\n", nt_path);
                 break;
             case ERROR_NOT_READY:       // STATUS_POWER_STATE_INVALID among others
                 if (wl_fast_startup_on())

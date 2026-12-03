@@ -678,8 +678,10 @@ DWORD wl_enum_devices(wl_device** devs, size_t* n) {
                 d.partition = p->PartitionNumber;
                 d.length = (uint64_t)p->PartitionLength.QuadPart;
                 d.gpt = layout->PartitionStyle == PARTITION_STYLE_GPT;
-                if (d.gpt)
+                if (d.gpt) {
                     d.gpt_type = p->Gpt.PartitionType;
+                    d.gpt_id = p->Gpt.PartitionId;
+                }
                 else
                     d.mbr_type = p->Mbr.PartitionType;
                 _snwprintf(d.nt_path, 96, L"\\Device\\Harddisk%lu\\Partition%lu", disk, p->PartitionNumber);
@@ -739,6 +741,37 @@ DWORD wl_resolve_device(const WCHAR* arg, WCHAR* nt_path, size_t chars, wl_devic
                 if (info)
                     *info = devs[i];
                 found = true;
+            }
+        }
+
+        free(devs);
+
+        return found ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+    }
+
+    if (!_wcsnicmp(arg, L"PARTUUID=", 9)) {
+        const WCHAR* g = arg + 9;
+        bool found = false;
+
+        if (*g == L'{')
+            g++;
+        if (wcslen(g) < 36 || (g[36] && !(g[36] == L'}' && !g[37])))
+            return ERROR_INVALID_PARAMETER;
+
+        wl_enum_devices(&devs, &n);
+
+        for (i = 0; i < n; i++) {
+            WCHAR s[40];
+
+            if (!devs[i].gpt || StringFromGUID2(&devs[i].gpt_id, s, 40) != 39)
+                continue;
+            if (!_wcsnicmp(s + 1, g, 36)) {   // StringFromGUID2 gives {...}
+                wcsncpy(nt_path, devs[i].nt_path, chars);
+                nt_path[chars - 1] = 0;
+                if (info)
+                    *info = devs[i];
+                found = true;
+                break;
             }
         }
 
