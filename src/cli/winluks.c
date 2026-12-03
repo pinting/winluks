@@ -1114,6 +1114,9 @@ static int cmd_uninstall(void) {
     } else if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
         printf("the driver isn't installed\n");
         return EXIT_OK;
+    } else if (err == ERROR_SUCCESS_REBOOT_REQUIRED) {
+        printf("driver removed; it is still loaded (something still references a closed volume) and goes away at the next restart\n");
+        return EXIT_OK;
     } else if (err) {
         print_error("uninstalling failed", err);
         return EXIT_ERROR;

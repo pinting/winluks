@@ -318,6 +318,25 @@ DWORD wl_service_install(const WCHAR* sys_path) {
     return err;
 }
 
+/* Writes out modified pages and drops the standby list. Pages that the memory manager still
+ * caches for files of a closed (dismounted) volume keep those files' objects, and with them
+ * the volume's device object, alive; the driver can't unload until they're gone. Only done
+ * when the driver is being stopped and the stop is pending. */
+static void release_cached_pages(void) {
+    typedef LONG (NTAPI *nt_set_system_information)(ULONG, PVOID, ULONG);
+    nt_set_system_information fn;
+    ULONG cmd;
+
+    fn = (nt_set_system_information)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetSystemInformation");
+    if (!fn || wl_enable_privilege(L"SeProfileSingleProcessPrivilege") != ERROR_SUCCESS)
+        return;
+
+    cmd = 3;    // MemoryFlushModifiedList
+    fn(80, &cmd, sizeof(cmd));   // SystemMemoryListInformation
+    cmd = 4;    // MemoryPurgeStandbyList
+    fn(80, &cmd, sizeof(cmd));
+}
+
 DWORD wl_service_uninstall(void) {
     SC_HANDLE scm, svc;
     SERVICE_STATUS ss;
@@ -349,19 +368,23 @@ DWORD wl_service_uninstall(void) {
         err = ERROR_SUCCESS;
     }
 
-    for (i = 0; i < 50; i++) {
+    for (i = 0; i < 150; i++) {
         if (!QueryServiceStatus(svc, &ss) || ss.dwCurrentState == SERVICE_STOPPED)
             break;
+        if (i == 50)
+            release_cached_pages();
         Sleep(100);
     }
 
     if (!DeleteService(svc))
         err = GetLastError();
+    else if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED)
+        err = ERROR_SUCCESS_REBOOT_REQUIRED;     // removed, but the image stays loaded for now
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
 
-    if (err == ERROR_SUCCESS && GetSystemDirectoryW(path, MAX_PATH - 32)) {
+    if ((err == ERROR_SUCCESS || err == ERROR_SUCCESS_REBOOT_REQUIRED) && GetSystemDirectoryW(path, MAX_PATH - 32)) {
         wcscat(path, L"\\drivers\\winluks.sys");
         DeleteFileW(path);
     }
