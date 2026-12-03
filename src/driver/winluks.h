@@ -44,6 +44,13 @@
 #define WL_IOCTL_MOUNTDEV_LINK_CREATED_RW CTL_CODE(MOUNTDEVCONTROLTYPE, 4, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define WL_IOCTL_MOUNTDEV_LINK_DELETED_RW CTL_CODE(MOUNTDEVCONTROLTYPE, 5, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
+#ifndef DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT
+#define DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT    0x40000000
+#endif
+#ifndef STATUS_TRIM_READ_ZERO_NOT_SUPPORTED
+#define STATUS_TRIM_READ_ZERO_NOT_SUPPORTED ((NTSTATUS)0xC0000472L)
+#endif
+
 #ifndef IOCTL_VOLUME_IS_DYNAMIC
 #define IOCTL_VOLUME_IS_DYNAMIC     CTL_CODE(IOCTL_VOLUME_BASE, 18, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #endif
@@ -86,6 +93,8 @@ struct _wl_volume {
     LONG trims;                 // TRIM requests passed down
     volatile LONG no_target_relation;  // don't name the underlying PDO as our target device (PnP-driven teardown)
     LONG direct_opens;          // diagnostics: handles opened on the volume device itself (not through a file system)
+    volatile LONG data_opens;   // those of them with read or write access: a program using the raw volume (they
+                                // keep a close without --force and a safe removal from going ahead)
     PVOID work;                 // preallocated work item for teardown from a PnP callback (volume.c)
     EX_RUNDOWN_REF rundown;     // held by every IRP in flight
     volatile LONG teardown_started;
