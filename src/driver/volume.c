@@ -5,6 +5,7 @@
  * mount manager registration. */
 
 #include "winluks.h"
+#include "luks_foreign.h"
 #include <initguid.h>
 #include <wdmguid.h>
 
@@ -759,6 +760,36 @@ end:
     return Status;
 }
 
+// A detached header: the device must not hold anything but ciphertext (see luks_foreign.h)
+static NTSTATUS check_not_foreign(wl_volume* vol) {
+    ULONG len = LUKS_FOREIGN_PROBE_BYTES;
+    const char* what;
+    uint8_t* buf;
+    NTSTATUS Status;
+
+    if (len % vol->lower_sector_size)
+        len = vol->lower_sector_size;
+    if (len > vol->lower_length)
+        len = (ULONG)(vol->lower_length - vol->lower_length % vol->lower_sector_size);
+    if (len < 512)
+        return STATUS_SUCCESS;
+
+    buf = ExAllocatePoolWithTag(NonPagedPoolNx, len, WL_TAG);
+    if (!buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    Status = lower_read(vol, 0, buf, len);
+    if (!NT_SUCCESS(Status)) {
+        LOG("volume %lu: reading the device's start returned %08lx\n", vol->number, Status);
+    } else if ((what = luks_foreign_signature(buf, len, vol->lower_sector_size, vol->lower_length, vol->uuid))) {
+        LOG("volume %lu: the device holds %s, not the data of this container: refusing\n", vol->number, what);
+        Status = STATUS_UNRECOGNIZED_VOLUME;
+    }
+
+    ExFreePoolWithTag(buf, WL_TAG);
+    return Status;
+}
+
 static void query_lower(wl_volume* vol) {
     STORAGE_PROPERTY_QUERY q;
     STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR aad;
@@ -853,6 +884,26 @@ static NTSTATUS lock_lower(wl_volume* vol) {
     if (!NT_SUCCESS(Status)) {
         LOG("volume %lu: opening the underlying device exclusively returned %08lx\n", vol->number, Status);
         return Status == STATUS_SHARING_VIOLATION ? STATUS_DEVICE_BUSY : Status;
+    }
+
+    /* The lock is taken by name, the I/O goes to the device the name resolved to when the
+     * volume was created: both must be the same device, or a name rebound in between
+     * (hot-plug, renumbering) would lock one disk and write to another. */
+    {
+        PFILE_OBJECT lfo;
+
+        Status = ObReferenceObjectByHandle(h, 0, *IoFileObjectType, KernelMode, (void**)&lfo, NULL);
+        if (NT_SUCCESS(Status)) {
+            if (lfo->DeviceObject != vol->lower_base) {
+                LOG("volume %lu: %wZ is a different device now\n", vol->number, &vol->lower_path);
+                Status = STATUS_MEDIA_CHANGED;
+            }
+            ObDereferenceObject(lfo);
+        }
+        if (!NT_SUCCESS(Status)) {
+            ZwClose(h);
+            return Status;
+        }
     }
 
     if (!(access & GENERIC_WRITE) && !vol->readonly) {
@@ -1080,11 +1131,20 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
         goto end;
     }
 
-    if (!vol->detached_header) {
-        Status = check_header(vol, req->header_offset);
+    /* Exclusive first, then the identity checks through the device we will write to: what is
+     * checked can't change before the volume exists. */
+    if (!(req->flags & WINLUKS_OPEN_NO_LOCK)) {
+        Status = lock_lower(vol);
         if (!NT_SUCCESS(Status))
             goto end;
     }
+
+    if (!vol->detached_header)
+        Status = check_header(vol, req->header_offset);
+    else
+        Status = check_not_foreign(vol);
+    if (!NT_SUCCESS(Status))
+        goto end;
 
     vol->work = alloc_work();
     vol->crypto = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(luks_crypto_ctx), WL_TAG);
@@ -1122,12 +1182,6 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
             ExFreePoolWithTag(t, WL_TAG);
         } else
             vol->hw_aes = false;
-    }
-
-    if (!(req->flags & WINLUKS_OPEN_NO_LOCK)) {
-        Status = lock_lower(vol);
-        if (!NT_SUCCESS(Status))
-            goto end;
     }
 
     devobj->Flags |= DO_DIRECT_IO;

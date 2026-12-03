@@ -72,7 +72,9 @@ winluks uninstall
 ```
 
 `<device>` is `diskNpM` or `diskN` (as `winluks list` shows them), `\\.\PhysicalDriveN`,
-`UUID=<luks uuid>` or an NT device path.
+`UUID=<luks uuid>`, `PARTUUID=<GPT partition GUID>` or an NT device path. Disk numbers
+change as disks come and go, so scripts should use `UUID=` (`PARTUUID=` with a detached
+header).
 
 `close` refuses while files are open on the volume, and so does "Safely remove" on the
 disk; `close --force` closes anyway.
