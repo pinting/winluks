@@ -82,6 +82,8 @@ struct _wl_volume {
     PDEVICE_OBJECT devobj;
     ULONG number;
     volatile LONG state;        // WINLUKS_STATE_*
+    LONG dead_refusals;         // diagnostics: requests refused after teardown (the first ones are logged)
+    LONG trims;                 // TRIM requests passed down
     EX_RUNDOWN_REF rundown;     // held by every IRP in flight
     volatile LONG teardown_started;
 

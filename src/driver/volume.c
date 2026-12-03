@@ -484,9 +484,11 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     LOG("volume %lu: closing (force %u, device gone %u)\n", vol->number, force, device_gone);
 
-    if (device_gone)
+    if (device_gone) {
+        // like a removed medium: the file system verifies, fails and lets go (see dead_status)
+        devobj->Flags |= DO_VERIFY_VOLUME;
         InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
-    else
+    } else
         InterlockedCompareExchange(&vol->state, WINLUKS_STATE_CLOSING, WINLUKS_STATE_ACTIVE);
 
     Status = dismount_fs(vol, force, &dismount_handle);
@@ -1124,7 +1126,7 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
 
     LOG("volume %lu: opened %wZ: LUKS%u, mode %u, %u-bit key, %lu/%lu-byte sectors, payload %I64x+%I64x%s%s%s%s\n", vol->number,
         &vol->lower_path, vol->luks_version, vol->mode, vol->key_bits, vol->enc_sector_size, vol->sector_size, vol->payload_offset,
-        vol->length, vol->readonly ? ", read-only" : "", vol->discards ? ", discards" : "", vol->lock_handle ? ", locked" : "",
+        vol->length, vol->readonly ? ", read-only" : "", vol->discards ? (vol->lower_trim ? ", discards" : ", discards (the disk has no TRIM)") : "", vol->lock_handle ? ", locked" : "",
         vol->hw_aes ? ", AES-NI" : "");
 
     reply = Irp->AssociatedIrp.SystemBuffer;
@@ -1234,7 +1236,9 @@ NTSTATUS wl_ioctl_list(PIRP Irp) {
         e->state = (uint32_t)v->state;
         e->vflags = (v->readonly ? WINLUKS_VFLAG_READONLY : 0) | (v->discards ? WINLUKS_VFLAG_DISCARDS : 0) |
                     (v->lock_handle ? WINLUKS_VFLAG_LOCKED_LOWER : 0) | (v->removable ? WINLUKS_VFLAG_REMOVABLE : 0) |
-                    (v->hw_aes ? WINLUKS_VFLAG_HW_AES : 0) | (v->detached_header ? WINLUKS_VFLAG_DETACHED_HEADER : 0);
+                    (v->hw_aes ? WINLUKS_VFLAG_HW_AES : 0) | (v->detached_header ? WINLUKS_VFLAG_DETACHED_HEADER : 0) |
+                    (v->lower_trim ? WINLUKS_VFLAG_LOWER_TRIM : 0);
+        e->trims = (uint32_t)v->trims;
         e->luks_version = v->luks_version;
         e->cipher = v->cipher;
         e->mode = v->mode;

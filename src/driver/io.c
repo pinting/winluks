@@ -44,6 +44,30 @@ void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t*
  * Workers
  * ------------------------------------------------------------------------ */
 
+static void log_dead(wl_volume* vol, const char* what, ULONG code) {
+    if (InterlockedIncrement(&vol->dead_refusals) <= 30)
+        LOG("volume %lu: refused after teardown: %s %08lx\n", vol->number, what, code);
+}
+
+/* The status for a request to a torn-down volume. After the underlying device went away
+ * the volume behaves like a drive whose medium was removed: DO_VERIFY_VOLUME is set and
+ * requests fail with STATUS_VERIFY_REQUIRED, so the mounted file system verifies the
+ * volume, fails to (its reads, sent with SL_OVERRIDE_VERIFY_VOLUME, get
+ * STATUS_NO_SUCH_DEVICE) and marks it dismounted. Otherwise NTFS keeps the volume mounted
+ * forever: its dismount aborts on the first failed log write, and as a non-PnP device we
+ * can't send it the removal notifications a disk volume gets. */
+static NTSTATUS dead_status(wl_volume* vol, PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+
+    if ((vol->devobj->Flags & DO_VERIFY_VOLUME) && !(IrpSp->Flags & SL_OVERRIDE_VERIFY_VOLUME)) {
+        if (Irp->Tail.Overlay.Thread)
+            IoSetHardErrorOrVerifyDevice(Irp, vol->devobj);
+        return STATUS_VERIFY_REQUIRED;
+    }
+
+    return STATUS_NO_SUCH_DEVICE;
+}
+
 static void queue_irp(wl_volume* vol, PIRP Irp, PVOID work) {
     KIRQL irql;
 
@@ -204,7 +228,7 @@ static NTSTATUS do_write(wl_volume* vol, wl_worker* w, PIRP Irp) {
             break;
 
         if (vol->state == WINLUKS_STATE_DEAD) {
-            Status = STATUS_NO_SUCH_DEVICE;
+            Status = dead_status(vol, Irp);
             break;
         }
 
@@ -274,16 +298,16 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
             info = length;
         }
     } else if (work == WORK_WRITE) {
-        Status = vol->state == WINLUKS_STATE_DEAD ? STATUS_NO_SUCH_DEVICE : do_write(vol, w, Irp);
+        Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_write(vol, w, Irp);
         if (NT_SUCCESS(Status))
             info = IrpSp->Parameters.Write.Length;
     } else if (work == WORK_READ_FALLBACK) {
-        Status = vol->state == WINLUKS_STATE_DEAD ? STATUS_NO_SUCH_DEVICE : do_read_fallback(vol, w, Irp);
+        Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_read_fallback(vol, w, Irp);
         if (NT_SUCCESS(Status))
             info = IrpSp->Parameters.Read.Length;
     } else if (work == WORK_FLUSH_FALLBACK) {
         if (vol->state == WINLUKS_STATE_DEAD)
-            Status = STATUS_NO_SUCH_DEVICE;
+            Status = dead_status(vol, Irp);
         else {
             slot_submit(vol, &w->slot[0], IRP_MJ_FLUSH_BUFFERS, 0, 0, 0);
             Status = slot_wait(vol, &w->slot[0], IRP_MJ_FLUSH_BUFFERS);
@@ -524,8 +548,10 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
     ULONG length = write ? IrpSp->Parameters.Write.Length : IrpSp->Parameters.Read.Length;
     PIO_STACK_LOCATION next;
 
-    if (vol->state == WINLUKS_STATE_DEAD)
-        return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+    if (vol->state == WINLUKS_STATE_DEAD) {
+        log_dead(vol, write ? "write" : "read", (ULONG)(offset >> 9));
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
+    }
 
     if (length == 0)
         return wl_complete(Irp, STATUS_SUCCESS, 0);
@@ -542,11 +568,11 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
         return wl_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
 
     if (!ExAcquireRundownProtection(&vol->rundown))
-        return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
 
     if (vol->state == WINLUKS_STATE_DEAD) {
         ExReleaseRundownProtection(&vol->rundown);
-        return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
     }
 
     IoMarkIrpPending(Irp);
@@ -569,14 +595,16 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
 }
 
 static NTSTATUS volume_flush(wl_volume* vol, PIRP Irp) {
-    if (vol->state == WINLUKS_STATE_DEAD)
-        return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+    if (vol->state == WINLUKS_STATE_DEAD) {
+        log_dead(vol, "flush", 0);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
+    }
 
     if (vol->readonly)
         return wl_complete(Irp, STATUS_SUCCESS, 0);
 
     if (!ExAcquireRundownProtection(&vol->rundown))
-        return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
 
     IoMarkIrpPending(Irp);
 
@@ -845,6 +873,11 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
 
     Status = wl_lower_ioctl(vol, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, out, ooff + m * sizeof(DEVICE_DATA_SET_RANGE), NULL, 0, NULL);
 
+    if (NT_SUCCESS(Status))
+        InterlockedIncrement(&vol->trims);
+    else
+        LOG("volume %lu: TRIM of %lu ranges failed on the underlying device: %08lx\n", vol->number, m, Status);
+
     ExReleaseRundownProtection(&vol->rundown);
     ExFreePoolWithTag(out, WL_TAG);
 
@@ -863,8 +896,10 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
     if (vol->state == WINLUKS_STATE_DEAD && code != IOCTL_MOUNTDEV_QUERY_DEVICE_NAME && code != IOCTL_MOUNTDEV_QUERY_UNIQUE_ID &&
         code != IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME && code != IOCTL_MOUNTDEV_QUERY_STABLE_GUID &&
         code != IOCTL_MOUNTDEV_LINK_CREATED && code != IOCTL_MOUNTDEV_LINK_DELETED && code != WL_IOCTL_MOUNTDEV_LINK_CREATED_RW &&
-        code != WL_IOCTL_MOUNTDEV_LINK_DELETED_RW)
-        return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+        code != WL_IOCTL_MOUNTDEV_LINK_DELETED_RW) {
+        log_dead(vol, "ioctl", code);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
+    }
 
     switch (code) {
         // ---- mount manager ----
