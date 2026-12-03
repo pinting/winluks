@@ -1116,13 +1116,27 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
     switch (IrpSp->MajorFunction) {
-        case IRP_MJ_CREATE:
+        case IRP_MJ_CREATE: {
             /* Allowed in every state: during teardown the mount manager must still be able to
              * open us (a direct device open) to find our mount points. Nothing can mount any
              * more (VPB_LOCKED), and reads and writes fail once we aren't active. */
-            return wl_complete(Irp, STATUS_SUCCESS, 0);
+            LONG n = InterlockedIncrement(&vol->direct_opens);
+            PIO_SECURITY_CONTEXT sc = IrpSp->Parameters.Create.SecurityContext;
 
-        case IRP_MJ_CLEANUP:
+            if (vol->state != WINLUKS_STATE_ACTIVE && n <= 64)
+                LOG("volume %lu: direct open by process %Iu, access %08lx (%ld open)\n", vol->number, (ULONG_PTR)PsGetCurrentProcessId(),
+                    sc ? sc->DesiredAccess : 0, n);
+            return wl_complete(Irp, STATUS_SUCCESS, 0);
+        }
+
+        case IRP_MJ_CLEANUP: {
+            LONG n = InterlockedDecrement(&vol->direct_opens);
+
+            if (vol->state != WINLUKS_STATE_ACTIVE && n < 64)
+                LOG("volume %lu: direct handle closed by process %Iu (%ld open)\n", vol->number, (ULONG_PTR)PsGetCurrentProcessId(), n);
+            return wl_complete(Irp, STATUS_SUCCESS, 0);
+        }
+
         case IRP_MJ_CLOSE:
             return wl_complete(Irp, STATUS_SUCCESS, 0);
 
