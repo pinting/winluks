@@ -189,6 +189,43 @@ around the encryption. Layout IOCTLs and firmware IOCTLs are refused as well.
   Volumes stay serviceable until then, because the file systems flush through us first.
 * **Unload.** `DriverUnload` is set only while no volume exists, so `sc stop` can
   never yank a live volume.
+* **Low memory.** Every allocation can fail without leaving a half-open volume: an open
+  is all or nothing (if the PnP notification can't be registered or the mount manager
+  won't take the arrival, the open is undone); the work item a surprise removal needs is
+  allocated at open; the crypto self-test is retried at the next open if it couldn't get
+  memory at load (a self-test that computes wrong results stays final).
+
+### 2.6a Power transitions (`power.c`)
+
+Nothing of an open volume may reach the hibernation file: not its key, and not a mounted
+file system that Windows would resume while the disk may have been changed (dual boot).
+
+* **Fast startup.** An open is refused (`STATUS_POWER_STATE_INVALID`) while
+  `HiberbootEnabled` isn't 0 and hibernation is available
+  (`SYSTEM_POWER_CAPABILITIES.SystemS4 && HiberFilePresent`). The CLI checks the same before
+  asking for the passphrase and explains how to turn fast startup off.
+* **Leaving S0.** A non-PnP driver gets no system power IRPs. It registers on
+  `\Callback\PowerState` instead: `PO_CB_SYSTEM_STATE_LOCK` with FALSE arrives at
+  PASSIVE_LEVEL before any device is told about the transition (and before the power
+  manager takes the PnP lock), while the disks still run. It doesn't say whether the
+  target is S3 or S4, and that doesn't matter: if a hibernation file can be written at all,
+  every volume is closed with a forced close (flush, dismount, key wiped) in a work item
+  the callback waits for (at most 120 s, so the transition can't hang on us). That covers
+  hibernation, a hybrid shutdown, hybrid sleep (hibernation file written on the way into
+  S3) and S3 turning into S4 later. Windows calls it before a shutdown (S5) too, so with
+  hibernation on volumes are also closed cleanly then. With hibernation off, volumes stay
+  open across sleep and until the last-chance shutdown flush.
+  Opens are refused from the callback until the matching TRUE (back in S0); an open that
+  races with it is either counted by the callback (which reads the list under the lock
+  the open inserts under) or sees the flag.
+* **Leftover key material.** Closing wipes the key schedules, but the compiler also leaves
+  copies where no code names them: register spills, key-expansion temporaries, XMM
+  registers that a context switch saves. AES-NI code clears XMM0-15 when done; the stack
+  below the frames that ran crypto code is zeroed (`luks_burn_stack`): in every worker
+  thread before it exits, at the end of the open IOCTL (key setup and the AES-NI check run
+  on the caller's stack), and in the CLI after key derivation. The tests dump the guest's
+  memory at the power-off after a hibernation and searches it for every 16-byte piece of
+  the volume keys (a positive control first finds them while the volumes are open).
 
 ### 2.7 User mode (`winluks.exe`)
 
@@ -242,10 +279,11 @@ IV rule: the IV of an encryption sector at payload byte
 
 ## 6. Known limitations (documented for users)
 
-* The volume key sits in non-paged RAM. It can reach the hibernation file and crash
-  dumps on unencrypted system disks.
-* Fast startup and hibernation keep file systems mounted. With dual boot, close
-  containers (or disable fast startup) before booting Linux.
+* The volume key sits in non-paged RAM while a container is open. It can reach a crash
+  dump written meanwhile to an unencrypted disk. (It can't reach the hibernation file:
+  see 2.6a.)
+* With hibernation enabled, volumes are closed before every sleep, and programs with
+  files open on them lose those handles (data written is flushed first).
 * For whole-disk containers with no partition table, Windows offers to "initialize"
   the disk. Doing that destroys the LUKS header.
 * No Volume Shadow Copy, and no pagefile, hibernation or dump file on unlocked volumes.

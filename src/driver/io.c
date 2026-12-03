@@ -349,6 +349,9 @@ static void __stdcall worker_thread(void* context) {
         process_irp(vol, w, CONTAINING_RECORD(le, IRP, Tail.Overlay.ListEntry));
     }
 
+    // the stack is freed with the thread: no copies of round keys may be left in it
+    luks_burn_stack();
+
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

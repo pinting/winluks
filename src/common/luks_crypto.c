@@ -64,6 +64,32 @@ void luks_secure_zero(void* p, size_t len) {
     }
 }
 
+/* The compiler keeps copies of round keys and key schedule words where no code can name
+ * them: register spills on the stack and the XMM registers (which a context switch saves).
+ * Callers zero the stack below their own frame with luks_burn_stack() once they're done
+ * with a key, and luks_clear_xmm() clears the registers after AES-NI. */
+#if defined(__GNUC__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void luks_burn_stack(void) {
+    volatile uint8_t buf[LUKS_BURN_STACK_BYTES];
+
+    luks_secure_zero((void*)buf, sizeof(buf));
+}
+
+void luks_clear_xmm(void) {
+#if defined(__GNUC__) && defined(__x86_64__)
+    __asm__ __volatile__("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2\n\tpxor %%xmm3, %%xmm3\n\t"
+                         "pxor %%xmm4, %%xmm4\n\tpxor %%xmm5, %%xmm5\n\tpxor %%xmm6, %%xmm6\n\tpxor %%xmm7, %%xmm7\n\t"
+                         "pxor %%xmm8, %%xmm8\n\tpxor %%xmm9, %%xmm9\n\tpxor %%xmm10, %%xmm10\n\tpxor %%xmm11, %%xmm11\n\t"
+                         "pxor %%xmm12, %%xmm12\n\tpxor %%xmm13, %%xmm13\n\tpxor %%xmm14, %%xmm14\n\tpxor %%xmm15, %%xmm15"
+                         ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
+                         "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
+}
+
 /* ------------------------------------------------------------------------
  * Constant-time portable AES
  * ------------------------------------------------------------------------ */
@@ -596,6 +622,7 @@ static void aesni_encrypt_blocks(const uint8_t* rk, unsigned int nr, const uint8
         k[r] = _mm_setzero_si128();
     }
     luks_secure_zero(k, sizeof(k));
+    luks_clear_xmm();
 }
 
 LUKS_AESNI_FN
@@ -648,6 +675,7 @@ static void aesni_decrypt_blocks(const uint8_t* drk, unsigned int nr, const uint
         k[r] = _mm_setzero_si128();
     }
     luks_secure_zero(k, sizeof(k));
+    luks_clear_xmm();
 }
 
 // Multiplies the XTS tweak by x in GF(2^128) (little-endian convention).
@@ -755,6 +783,7 @@ static void aesni_xts_sector(const luks_crypto_ctx* ctx, bool encrypt, uint64_t 
     luks_secure_zero(k, sizeof(k));
     t = _mm_setzero_si128();
     (void)t;
+    luks_clear_xmm();
 }
 #endif
 

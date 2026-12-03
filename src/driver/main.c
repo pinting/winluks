@@ -132,7 +132,9 @@ static NTSTATUS ioctl_version(PIRP Irp) {
     r->abi_version = WINLUKS_ABI_VERSION;
     r->driver_version = (WINLUKS_VERSION_MAJOR << 16) | (WINLUKS_VERSION_MINOR << 8) | WINLUKS_VERSION_PATCH;
     r->hw_aes = wl.hw_aes;
-    r->selftest_ok = wl.selftest_ok;
+    r->selftest_ok = wl.selftest == WL_SELFTEST_PASSED;
+    r->selftest_failed = wl.selftest == WL_SELFTEST_FAILED;
+    r->power_closes = (uint32_t)wl.power_closes;
     r->num_volumes = wl.num_volumes;
 
     return wl_complete(Irp, STATUS_SUCCESS, sizeof(winluks_version_reply));
@@ -250,6 +252,8 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
     // only possible if an open raced with the unload request
     wl_close_all(true);
 
+    wl_power_uninit();
+
     IoUnregisterShutdownNotification(wl.ctldev);
     IoDeleteSymbolicLink(&wl.link_name);
     IoDeleteDevice(wl.ctldev);
@@ -262,26 +266,26 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
     }
 }
 
+// Runs the known-answer tests (software AES, then AES-NI if the CPU has it). Called with
+// selftest_lock held. A test that gives wrong results is final (nothing may be unlocked with
+// broken crypto); not getting the memory to run it isn't: the next open tries again.
 static void run_selftest(void) {
     uint8_t* scratch = ExAllocatePoolWithTag(NonPagedPoolNx, LUKS_SELFTEST_SCRATCH, WL_TAG);
     luks_crypto_ctx* ctx = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(luks_crypto_ctx), WL_TAG);
+    bool hw = false;
     int r;
 
-    wl.selftest_ok = false;
-    wl.hw_aes = false;
-
     if (!scratch || !ctx) {
-        LOG("out of memory\n");
+        LOG("out of memory: the self-test will run again at the next open\n");
         goto end;
     }
 
     r = luks_crypto_selftest(false, scratch, ctx);
     if (r != 0) {
         LOG("software AES self-test FAILED (case %d): refusing to unlock anything\n", r - 1);
+        wl.selftest = WL_SELFTEST_FAILED;
         goto end;
     }
-
-    wl.selftest_ok = true;
 
     luks_crypto_detect_cpu();
 
@@ -293,19 +297,38 @@ static void run_selftest(void) {
             KeRestoreExtendedProcessorState(&xs);
 
             if (r == 0)
-                wl.hw_aes = true;
+                hw = true;
             else
                 LOG("AES-NI self-test FAILED (case %d): using the software implementation\n", r - 1);
         }
     }
 
-    LOG("crypto self-test passed, AES-NI %s\n", wl.hw_aes ? "in use" : "not available");
+    wl.hw_aes = hw;
+    wl.selftest = WL_SELFTEST_PASSED;
+    LOG("crypto self-test passed, AES-NI %s\n", hw ? "in use" : "not available");
 
 end:
     if (scratch)
         ExFreePoolWithTag(scratch, WL_TAG);
     if (ctx)
         ExFreePoolWithTag(ctx, WL_TAG);
+}
+
+// For opens: STATUS_SUCCESS once the self-test has passed; STATUS_INTERNAL_ERROR if it failed;
+// STATUS_INSUFFICIENT_RESOURCES if it still can't run (try again later). PASSIVE_LEVEL.
+NTSTATUS wl_ensure_selftest(void) {
+    LONG st = *(volatile LONG*)&wl.selftest;
+
+    if (st == WL_SELFTEST_NOT_RUN) {
+        ExAcquireFastMutex(&wl.selftest_lock);
+        if (wl.selftest == WL_SELFTEST_NOT_RUN)
+            run_selftest();
+        st = wl.selftest;
+        ExReleaseFastMutex(&wl.selftest_lock);
+    }
+
+    return st == WL_SELFTEST_PASSED ? STATUS_SUCCESS :
+           st == WL_SELFTEST_FAILED ? STATUS_INTERNAL_ERROR : STATUS_INSUFFICIENT_RESOURCES;
 }
 
 _Function_class_(DRIVER_INITIALIZE)
@@ -336,7 +359,11 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
 
     LOG("WinLUKS %u.%u.%u loading\n", WINLUKS_VERSION_MAJOR, WINLUKS_VERSION_MINOR, WINLUKS_VERSION_PATCH);
 
+    wl.selftest = WL_SELFTEST_NOT_RUN;
+    ExInitializeFastMutex(&wl.selftest_lock);
+    ExAcquireFastMutex(&wl.selftest_lock);
     run_selftest();
+    ExReleaseFastMutex(&wl.selftest_lock);
 
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         DriverObject->MajorFunction[i] = wl_dispatch;
@@ -356,11 +383,20 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
     // SYSTEM and Administrators only: the control device unlocks volumes
     wl_set_device_sd(wl.ctldev, true);
 
+    // without it a hibernation could write a volume key to disk: no driver then
+    Status = wl_power_init();
+    if (!NT_SUCCESS(Status)) {
+        LOG("wl_power_init returned %08lx\n", Status);
+        IoDeleteDevice(wl.ctldev);
+        goto fail;
+    }
+
     RtlInitUnicodeString(&wl.link_name, WINLUKS_CONTROL_LINK);
 
     Status = IoCreateSymbolicLink(&wl.link_name, &name);
     if (!NT_SUCCESS(Status)) {
         LOG("IoCreateSymbolicLink returned %08lx\n", Status);
+        wl_power_uninit();
         IoDeleteDevice(wl.ctldev);
         goto fail;
     }

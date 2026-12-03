@@ -86,6 +86,7 @@ struct _wl_volume {
     LONG trims;                 // TRIM requests passed down
     volatile LONG no_target_relation;  // don't name the underlying PDO as our target device (PnP-driven teardown)
     LONG direct_opens;          // diagnostics: handles opened on the volume device itself (not through a file system)
+    PVOID work;                 // preallocated work item for teardown from a PnP callback (volume.c)
     EX_RUNDOWN_REF rundown;     // held by every IRP in flight
     volatile LONG teardown_started;
 
@@ -153,20 +154,36 @@ typedef struct {
     volatile LONG next_number;
     EX_RUNDOWN_REF ctl_rundown; // held by control IOCTLs in progress
     bool hw_aes;
-    bool selftest_ok;
+    LONG selftest;              // WL_SELFTEST_*; written under selftest_lock
+    FAST_MUTEX selftest_lock;
     volatile LONG shutting_down;
+    volatile LONG leaving_s0;    // between PO_CB_SYSTEM_STATE_LOCK FALSE and TRUE (power.c)
+    volatile LONG power_closes;  // volumes closed before a power transition since the driver loaded
     UNICODE_STRING link_name;
     PDRIVER_UNLOAD unload;
 } wl_globals;
+
+// crypto self-test outcome: until it has run (it needs memory), opens retry it; a failure is final
+#define WL_SELFTEST_NOT_RUN     0
+#define WL_SELFTEST_PASSED      1
+#define WL_SELFTEST_FAILED      2
 
 extern wl_globals wl;
 
 // main.c
 NTSTATUS wl_complete(PIRP Irp, NTSTATUS Status, ULONG_PTR information);
 void wl_update_unload(void);
+NTSTATUS wl_ensure_selftest(void);
+
+// power.c
+NTSTATUS wl_power_init(void);
+void wl_power_uninit(void);
+bool wl_hibernation_possible(void);
+bool wl_fast_startup_on(void);
 
 // volume.c
 NTSTATUS wl_ioctl_open(PIRP Irp);
+ULONG wl_count_volumes(void);
 NTSTATUS wl_ioctl_close(PIRP Irp);
 NTSTATUS wl_ioctl_list(PIRP Irp);
 NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_callback);

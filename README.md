@@ -82,10 +82,10 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 
 ## Limitations
 
-* The volume key is in kernel memory while the container is open: crash dumps and the
-  hibernation file on unencrypted disks can contain it.
-* Fast startup and hibernation keep file systems mounted: on a dual-boot machine, close
-  the containers (or turn fast startup off) before booting Linux.
+* The volume key is in kernel memory while the container is open: a crash dump written
+  meanwhile can contain it.
+* With hibernation enabled, `open` is refused while fast startup is on, and every volume
+  is closed before Windows sleeps, hibernates or shuts down.
 * No paging, hibernation or crash dump files and no shadow copies on WinLUKS volumes.
 * Disk Management shows a whole-disk container as an uninitialized disk: initializing it
   overwrites the LUKS header.

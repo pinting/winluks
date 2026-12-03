@@ -87,6 +87,14 @@ void luks_aes_decrypt_blocks(const uint8_t* enc_rk, const uint8_t* dec_rk, unsig
 // Wipes memory in a way the compiler can't elide.
 void luks_secure_zero(void* p, size_t len);
 
+// Zeroes this much of the stack below the caller's frame (copies the compiler made of key
+// material: spills, temporaries). Call it from the frame that called into the crypto code.
+#define LUKS_BURN_STACK_BYTES   6144
+void luks_burn_stack(void);
+
+// Zeroes XMM0-15 (after AES-NI: the registers would hold round keys).
+void luks_clear_xmm(void);
+
 #ifdef __cplusplus
 }
 #endif
