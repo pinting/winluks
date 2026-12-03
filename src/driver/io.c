@@ -800,6 +800,12 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     if (vol->readonly)
         return wl_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
 
+    /* A TRIM that doesn't say its ranges are free (as file systems do) and doesn't waive
+     * zeros on later reads asks for zeros there: the volume can't give them (deallocated
+     * ciphertext decrypts to garbage), whatever the disk below does. Windows' own answer. */
+    if (!(dsm->Flags & (DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED | DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT)))
+        return wl_complete(Irp, STATUS_TRIM_READ_ZERO_NOT_SUPPORTED, 0);
+
     if (!vol->discards || !vol->lower_trim)
         return wl_complete(Irp, STATUS_SUCCESS, 0);
 
@@ -865,7 +871,8 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
 
     out->Size = sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES);
     out->Action = DeviceDsmAction_Trim;
-    out->Flags = dsm->Flags & ~DEVICE_DSM_FLAG_ENTIRE_DATA_SET_RANGE & DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED;
+    // to the disk below, trimmed payload ranges are free space: nobody may read them back
+    out->Flags = DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED;
     out->DataSetRangesOffset = ooff;
     out->DataSetRangesLength = m * sizeof(DEVICE_DATA_SET_RANGE);
 
@@ -1169,6 +1176,10 @@ static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
     return Status;
 }
 
+// what makes a direct open a program using the raw volume
+#define DATA_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)
+#define WL_DATA_OPEN 0x574c4430   // FsContext2 of such a file object
+
 NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
@@ -1188,6 +1199,14 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
 
             n = InterlockedIncrement(&vol->direct_opens);
 
+            /* A program reading or writing the raw volume (Windows' own opens only ask for
+             * attributes): marked in the file object (ours: no file system owns it), counted
+             * until its cleanup. */
+            if (sc && IrpSp->FileObject && (sc->DesiredAccess & DATA_ACCESS)) {
+                IrpSp->FileObject->FsContext2 = (PVOID)WL_DATA_OPEN;
+                InterlockedIncrement(&vol->data_opens);
+            }
+
             if (vol->state != WINLUKS_STATE_ACTIVE && n <= 64)
                 LOG("volume %lu: direct open by process %Iu, access %08lx (%ld open)\n", vol->number, (ULONG_PTR)PsGetCurrentProcessId(),
                     sc ? sc->DesiredAccess : 0, n);
@@ -1196,6 +1215,11 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
 
         case IRP_MJ_CLEANUP: {
             LONG n = InterlockedDecrement(&vol->direct_opens);
+
+            if (IrpSp->FileObject && IrpSp->FileObject->FsContext2 == (PVOID)WL_DATA_OPEN) {
+                IrpSp->FileObject->FsContext2 = NULL;
+                InterlockedDecrement(&vol->data_opens);
+            }
 
             if (vol->state != WINLUKS_STATE_ACTIVE && n < 64)
                 LOG("volume %lu: direct handle closed by process %Iu (%ld open)\n", vol->number, (ULONG_PTR)PsGetCurrentProcessId(), n);

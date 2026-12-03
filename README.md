@@ -76,7 +76,7 @@ winluks uninstall
 change as disks come and go, so scripts should use `UUID=` (`PARTUUID=` with a detached
 header).
 
-`close` refuses while files are open on the volume, and so does "Safely remove" on the
+`close` refuses while files or the raw volume are open, and so does "Safely remove" on the
 disk; `close --force` closes anyway.
 
 Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 busy,

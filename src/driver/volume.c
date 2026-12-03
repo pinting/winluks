@@ -506,6 +506,15 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     if (InterlockedCompareExchange(&vol->teardown_started, 1, 0) != 0)
         return STATUS_DEVICE_BUSY;
 
+    /* A program using the raw volume (no file system in between to refuse the lock) would
+     * lose it mid-write: like open files, that keeps a close without --force, and a safe
+     * removal, from going ahead. */
+    if (!force && !device_gone && vol->data_opens > 0) {
+        LOG("volume %lu: in use: %ld handle(s) open on the raw volume\n", vol->number, vol->data_opens);
+        InterlockedExchange(&vol->teardown_started, 0);
+        return STATUS_DEVICE_BUSY;
+    }
+
     ObReferenceObject(devobj);
 
     LOG("volume %lu: closing (force %u, device gone %u)\n", vol->number, force, device_gone);
