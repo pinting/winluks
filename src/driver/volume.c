@@ -45,8 +45,9 @@ static void unlock_list(void) {
  * ------------------------------------------------------------------------ */
 
 // Control device: SYSTEM and Administrators only.
-// Volumes: the same, plus Everyone may traverse and read attributes (needed to use
-// files through the mounted file system, but not to read the raw plaintext).
+// Volumes: the same, plus Everyone may open the volume itself to read its attributes (as
+// Explorer and others do), but not to read the raw plaintext. This ACL applies to direct
+// opens of the volume only; files are protected by the file system's own ACLs.
 void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only) {
     static sid2 system_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_LOCAL_SYSTEM_RID, 0 } };
     static sid2 admins_sid = { SID_REVISION, 2, { SECURITY_NT_AUTHORITY }, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS } };
@@ -484,6 +485,13 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     LOG("volume %lu: closing (force %u, device gone %u)\n", vol->number, force, device_gone);
 
+    /* The file system announces the lock and dismount to whoever registered for notifications
+     * on its handles, through our target device (the underlying PDO). While a PnP event on
+     * that PDO is being processed (we're in its callback, or it's gone), a synchronous
+     * notification to it could wait for that very event: from now on, have none. */
+    if (in_pnp_callback || device_gone)
+        InterlockedExchange(&vol->no_target_relation, 1);
+
     if (device_gone) {
         // like a removed medium: the file system verifies, fails and lets go (see dead_status)
         devobj->Flags |= DO_VERIFY_VOLUME;
@@ -494,6 +502,8 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     Status = dismount_fs(vol, force, &dismount_handle);
     if (!NT_SUCCESS(Status)) {
         // still in use: back to normal service
+        if (!device_gone)
+            InterlockedExchange(&vol->no_target_relation, 0);
         InterlockedCompareExchange(&vol->state, WINLUKS_STATE_ACTIVE, WINLUKS_STATE_CLOSING);
         InterlockedExchange(&vol->teardown_started, 0);
         ObDereferenceObject(devobj);
@@ -926,8 +936,13 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
 
     format_devname(number, devname_buf, &devname);
 
+    /* No FILE_DEVICE_SECURE_OPEN (like Windows' own volumes): with it, the I/O manager checks
+     * the device's ACL on every file open through the mounted file system as well, so standard
+     * users couldn't write their files. The device ACL (wl_set_device_sd) then governs direct
+     * opens of the volume, and named opens that reach us instead of a file system are refused
+     * in wl_volume_dispatch. */
     Status = IoCreateDevice(wl.drvobj, sizeof(wl_volume), &devname, FILE_DEVICE_DISK,
-                            FILE_DEVICE_SECURE_OPEN | ((req->flags & WINLUKS_OPEN_READONLY) ? FILE_READ_ONLY_DEVICE : 0), false, &devobj);
+                            (req->flags & WINLUKS_OPEN_READONLY) ? FILE_READ_ONLY_DEVICE : 0, false, &devobj);
     if (!NT_SUCCESS(Status)) {
         LOG("IoCreateDevice returned %08lx\n", Status);
         goto end;

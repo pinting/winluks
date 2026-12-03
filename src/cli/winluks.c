@@ -979,7 +979,14 @@ static int close_one(HANDLE ctl, winluks_volume_info* v, bool force) {
     if (letter)
         wl_notify_remove_pending(letter);
 
-    err = wl_driver_close(ctl, v->volume_number, NULL, force ? WINLUKS_CLOSE_FORCE : 0);
+    /* Locking the volume tells Explorer and others that registered for notifications on their
+     * handles to let go, but they may do so only after the first attempt failed: try a few times. */
+    for (int attempt = 0; ; attempt++) {
+        err = wl_driver_close(ctl, v->volume_number, NULL, force ? WINLUKS_CLOSE_FORCE : 0);
+        if (err != ERROR_BUSY || attempt == 5)
+            break;
+        Sleep(500);
+    }
 
     if (err == ERROR_BUSY) {
         fprintf(stderr, "winluks: volume %u%s%lc%s is in use: close the files and programs using it, or use --force\n", v->volume_number,

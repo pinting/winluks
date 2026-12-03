@@ -1112,6 +1112,60 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
  * Dispatch
  * ------------------------------------------------------------------------ */
 
+/* IRP_MN_QUERY_DEVICE_RELATIONS / TargetDeviceRelation (IoGetRelatedTargetDevice): we're not
+ * a PnP device, so we name the underlying device's PDO. Handle-based device notifications
+ * (RegisterDeviceNotification on a handle to a file on our volume, as Explorer does) and
+ * the file system's volume events (FsRtlNotifyVolumeEvent: lock, dismount, ...) go there:
+ * Explorer lets go of the drive when it's locked for closing or the disk is removed. */
+static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
+    PDEVICE_OBJECT top;
+    PIRP Irp2;
+    PIO_STACK_LOCATION sp;
+    KEVENT event;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status;
+
+    if (vol->state == WINLUKS_STATE_DEAD || vol->no_target_relation || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !ExAcquireRundownProtection(&vol->rundown)) {
+        Status = Irp->IoStatus.Status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return Status;
+    }
+
+    top = IoGetAttachedDeviceReference(vol->lower_base);
+
+    KeInitializeEvent(&event, NotificationEvent, false);
+    Irp2 = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, top, NULL, 0, NULL, &event, &iosb);
+    if (Irp2) {
+        Irp2->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        Irp2->IoStatus.Information = 0;
+        sp = IoGetNextIrpStackLocation(Irp2);
+        sp->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
+        sp->Parameters.QueryDeviceRelations.Type = TargetDeviceRelation;
+        sp->FileObject = vol->lower_fo;
+
+        Status = IoCallDriver(top, Irp2);
+        if (Status == STATUS_PENDING) {
+            KeWaitForSingleObject(&event, Executive, KernelMode, false, NULL);
+            Status = iosb.Status;
+        }
+    } else
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+
+    ObDereferenceObject(top);
+    ExReleaseRundownProtection(&vol->rundown);
+
+    // the relations (a referenced PDO) become the caller's
+    if (NT_SUCCESS(Status) && iosb.Information) {
+        Irp->IoStatus.Information = iosb.Information;
+        return wl_complete(Irp, STATUS_SUCCESS, iosb.Information);
+    }
+
+    Status = Irp->IoStatus.Status;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
 NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
@@ -1120,8 +1174,16 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
             /* Allowed in every state: during teardown the mount manager must still be able to
              * open us (a direct device open) to find our mount points. Nothing can mount any
              * more (VPB_LOCKED), and reads and writes fail once we aren't active. */
-            LONG n = InterlockedIncrement(&vol->direct_opens);
+            LONG n;
             PIO_SECURITY_CONTEXT sc = IrpSp->Parameters.Create.SecurityContext;
+
+            /* Only the volume itself can be opened here. A name (or an open relative to a
+             * direct handle) belongs to a mounted file system; one that reaches us bypassed it
+             * (no file system mounted, e.g. during teardown), and must not get anywhere. */
+            if (IrpSp->FileObject && (IrpSp->FileObject->FileName.Length > 0 || IrpSp->FileObject->RelatedFileObject))
+                return wl_complete(Irp, STATUS_ACCESS_DENIED, 0);
+
+            n = InterlockedIncrement(&vol->direct_opens);
 
             if (vol->state != WINLUKS_STATE_ACTIVE && n <= 64)
                 LOG("volume %lu: direct open by process %Iu, access %08lx (%ld open)\n", vol->number, (ULONG_PTR)PsGetCurrentProcessId(),
@@ -1151,6 +1213,10 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
             return volume_ioctl(vol, Irp);
 
         case IRP_MJ_PNP:
+            if (IrpSp->MinorFunction == IRP_MN_QUERY_DEVICE_RELATIONS &&
+                IrpSp->Parameters.QueryDeviceRelations.Type == TargetDeviceRelation)
+                return query_target_relation(vol, Irp);
+
             if (IrpSp->MinorFunction == IRP_MN_DEVICE_USAGE_NOTIFICATION) {
                 DEVICE_USAGE_NOTIFICATION_TYPE t = IrpSp->Parameters.UsageNotification.Type;
 

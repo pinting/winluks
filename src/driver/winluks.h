@@ -84,6 +84,7 @@ struct _wl_volume {
     volatile LONG state;        // WINLUKS_STATE_*
     LONG dead_refusals;         // diagnostics: requests refused after teardown (the first ones are logged)
     LONG trims;                 // TRIM requests passed down
+    volatile LONG no_target_relation;  // don't name the underlying PDO as our target device (PnP-driven teardown)
     LONG direct_opens;          // diagnostics: handles opened on the volume device itself (not through a file system)
     EX_RUNDOWN_REF rundown;     // held by every IRP in flight
     volatile LONG teardown_started;
