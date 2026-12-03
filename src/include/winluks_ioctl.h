@@ -56,6 +56,7 @@
 #define WINLUKS_VFLAG_REMOVABLE         0x00000008
 #define WINLUKS_VFLAG_HW_AES            0x00000010
 #define WINLUKS_VFLAG_DETACHED_HEADER   0x00000020
+#define WINLUKS_VFLAG_LOWER_TRIM        0x00000040  // the underlying device supports TRIM
 
 #define WINLUKS_MAX_KEY                 64
 #define WINLUKS_MAX_PATH                260         // WCHARs, including the terminating NUL
@@ -115,7 +116,7 @@ typedef struct {
     uint32_t enc_sector_size;
     uint32_t sector_size;           // logical sector size of the decrypted volume
     uint32_t key_bits;
-    uint32_t reserved0;
+    uint32_t trims;                 // TRIM requests passed to the underlying device
     uint64_t length;
     uint64_t payload_offset;
     uint64_t reads, writes, flushes, errors;    // completed IRPs

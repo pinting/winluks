@@ -73,26 +73,63 @@ DWORD wl_enable_privilege(const WCHAR* name) {
 }
 
 DWORD wl_open_control(HANDLE* h) {
-    DWORD err;
+    DWORD err, state, start_err = ERROR_SUCCESS;
 
-    *h = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (*h != INVALID_HANDLE_VALUE)
-        return ERROR_SUCCESS;
+    // Demand start: if the control device doesn't exist, start the service. A previous
+    // stop may still be finishing (STOP_PENDING until the image is unloaded), during which
+    // StartService says "already running", or right after it reports STOPPED, "file not
+    // found"; wait that out rather than failing.
+    for (int attempt = 0; attempt < 30; attempt++) {
+        *h = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0,
+                         NULL);
+        if (*h != INVALID_HANDLE_VALUE)
+            return ERROR_SUCCESS;
 
-    err = GetLastError();
-    if (err != ERROR_FILE_NOT_FOUND)
-        return err;
+        err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND)
+            return err;
 
-    // not loaded: start the service (demand start)
-    err = wl_service_start();
-    if (err != ERROR_SUCCESS && err != ERROR_SERVICE_ALREADY_RUNNING)
-        return err;
+        state = wl_service_state();
+        if (state == 0)
+            return ERROR_SERVICE_DOES_NOT_EXIST;
 
-    *h = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (*h == INVALID_HANDLE_VALUE)
-        return GetLastError();
+        if (state == SERVICE_STOPPED) {
+            err = wl_service_start();
+            if (err == ERROR_SUCCESS)
+                continue;
+            if (err != ERROR_SERVICE_ALREADY_RUNNING && err != ERROR_FILE_NOT_FOUND)
+                return err;
+            start_err = err;
+        }
 
-    return ERROR_SUCCESS;
+        Sleep(500);
+    }
+
+    if (wl_service_state() == SERVICE_STOP_PENDING)
+        return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+
+    return start_err != ERROR_SUCCESS ? start_err : ERROR_SERVICE_REQUEST_TIMEOUT;
+}
+
+// The service's current state (SERVICE_RUNNING, ...), or 0 if it isn't installed.
+DWORD wl_service_state(void) {
+    SC_HANDLE scm, svc;
+    SERVICE_STATUS st;
+    DWORD state = 0;
+
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm)
+        return 0;
+
+    svc = OpenServiceW(scm, WINLUKS_SERVICE_NAME, SERVICE_QUERY_STATUS);
+    if (svc) {
+        state = QueryServiceStatus(svc, &st) ? st.dwCurrentState : SERVICE_STOPPED;
+        CloseServiceHandle(svc);
+    }
+
+    CloseServiceHandle(scm);
+
+    return state;
 }
 
 DWORD wl_driver_version(HANDLE ctl, winluks_version_reply* r) {

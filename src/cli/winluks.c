@@ -248,8 +248,10 @@ static int need_control(HANDLE* ctl) {
     DWORD err = wl_open_control(ctl);
 
     if (err != ERROR_SUCCESS) {
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_SERVICE_DOES_NOT_EXIST)
+        if (err == ERROR_SERVICE_DOES_NOT_EXIST)
             fprintf(stderr, "winluks: the driver isn't installed (run \"winluks install\" as administrator)\n");
+        else if (err == ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
+            fprintf(stderr, "winluks: the driver is still unloading (stop pending); try again later\n");
         else
             print_error("can't open the driver", err);
         return EXIT_ERROR;
@@ -411,11 +413,12 @@ static int cmd_status(void) {
         printf("  size:         %s (%llu bytes, %u-byte sectors), data at offset %llu\n", size, (unsigned long long)v->length,
                v->sector_size, (unsigned long long)v->payload_offset);
         printf("  flags:        %s%s%s%s%s\n", (v->vflags & WINLUKS_VFLAG_READONLY) ? "read-only " : "read-write ",
-               (v->vflags & WINLUKS_VFLAG_DISCARDS) ? "discards " : "", (v->vflags & WINLUKS_VFLAG_LOCKED_LOWER) ? "locked " : "",
+               (v->vflags & WINLUKS_VFLAG_DISCARDS) ? ((v->vflags & WINLUKS_VFLAG_LOWER_TRIM) ? "discards " : "discards(no-TRIM-on-disk) ") : "", (v->vflags & WINLUKS_VFLAG_LOCKED_LOWER) ? "locked " : "",
                (v->vflags & WINLUKS_VFLAG_REMOVABLE) ? "removable " : "", (v->vflags & WINLUKS_VFLAG_DETACHED_HEADER) ? "detached-header" : "");
-        printf("  I/O:          %llu reads (%llu bytes), %llu writes (%llu bytes), %llu flushes, %llu errors\n",
+        printf("  I/O:          %llu reads (%llu bytes), %llu writes (%llu bytes), %llu flushes, %lu trims, %llu errors\n",
                (unsigned long long)v->reads, (unsigned long long)v->bytes_read, (unsigned long long)v->writes,
-               (unsigned long long)v->bytes_written, (unsigned long long)v->flushes, (unsigned long long)v->errors);
+               (unsigned long long)v->bytes_written, (unsigned long long)v->flushes, (unsigned long)v->trims,
+               (unsigned long long)v->errors);
     }
 
     free(vols);
