@@ -103,10 +103,13 @@ completes. Keys are wiped at close.
 7. Volume logical sector = max(encryption sector, underlying logical sector). The file
    system then never issues I/O smaller than one encryption sector, so no
    read-modify-write is needed. Reject an `offset` not aligned to it.
-8. `IoCreateDevice(FILE_DEVICE_DISK, FILE_DEVICE_SECURE_OPEN [| FILE_READ_ONLY_DEVICE])`
-   with an explicit DACL: SYSTEM and Administrators get full access, Everyone only
-   gets traverse, read-attributes and synchronize. Set `DO_DIRECT_IO` and
-   `StackSize = lower + 1`. Create the worker pool and preallocate per-worker
+8. `IoCreateDevice(FILE_DEVICE_DISK [, FILE_READ_ONLY_DEVICE])` with an explicit DACL:
+   SYSTEM and Administrators get full access, Everyone only gets read-attributes and
+   synchronize. Like Windows' own volumes, no `FILE_DEVICE_SECURE_OPEN`: with it the
+   I/O manager would apply this DACL to every file open through the file system too,
+   and standard users couldn't write their files. The DACL governs direct opens of the
+   volume; a named open that reaches the device instead of a file system is refused.
+   Set `DO_DIRECT_IO` and `StackSize = lower + 1`. Create the worker pool and preallocate per-worker
    resources. Clear `DO_DEVICE_INITIALIZING`.
 9. Register `EventCategoryTargetDeviceChange` on the lower file object.
 10. `IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION`. The mount manager then queries our
@@ -174,7 +177,14 @@ around the encryption. Layout IOCTLs and firmware IOCTLs are refused as well.
   close. If it succeeds the removal is allowed. Otherwise it is vetoed, and Windows
   reports "device in use".
 * **Underlying `REMOVE_COMPLETE` without a prior query** (surprise removal): mark the
-  volume dead immediately, then run a forced close from a work item.
+  volume dead immediately, then run a forced close from a work item. The volume behaves
+  like a removed medium (`DO_VERIFY_VOLUME`, `STATUS_VERIFY_REQUIRED`), so the file
+  system verifies, fails and lets go.
+* **Target device relation.** `IRP_MN_QUERY_DEVICE_RELATIONS/TargetDeviceRelation` is
+  answered with the underlying device's PDO, so handle-based device notifications and
+  the file system's lock and dismount events reach applications: Explorer lets go of
+  the drive when it's closed or the disk is removed. Refused during a PnP-driven
+  teardown, where a synchronous notification could wait on the event being processed.
 * **System shutdown.** A last-chance shutdown notification flushes every lower device.
   Volumes stay serviceable until then, because the file systems flush through us first.
 * **Unload.** `DriverUnload` is set only while no volume exists, so `sc stop` can
