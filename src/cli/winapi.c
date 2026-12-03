@@ -5,6 +5,7 @@
 
 #include "winapi.h"
 #include <dbt.h>
+#include <powerbase.h>
 #include <shlobj.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1019,4 +1020,20 @@ void wl_notify_remove_pending(WCHAR letter) {
 
     // lets Explorer and others close their handles before the dismount
     SendMessageTimeoutW(HWND_BROADCAST, WM_DEVICECHANGE, DBT_DEVICEREMOVEPENDING, (LPARAM)&dbv, SMTO_ABORTIFHUNG, 1000, &r);
+}
+
+/* Windows' fast startup is in effect: HiberbootEnabled (on unless set to 0) and hibernation
+ * available. The driver refuses opens then; this is the same rule, for a better message. */
+bool wl_fast_startup_on(void) {
+    SYSTEM_POWER_CAPABILITIES caps;
+    DWORD v = 1, len = sizeof(v);
+
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", L"HiberbootEnabled",
+                     RRF_RT_REG_DWORD, NULL, &v, &len) == ERROR_SUCCESS && v == 0)
+        return false;
+
+    if (CallNtPowerInformation(SystemPowerCapabilities, NULL, 0, &caps, sizeof(caps)) != 0)
+        return true;
+
+    return caps.SystemS4 && caps.HiberFilePresent;
 }

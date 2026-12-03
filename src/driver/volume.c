@@ -282,6 +282,26 @@ typedef struct {
     PVOID notify;
 } wl_work;
 
+static wl_work* alloc_work(void) {
+    wl_work* w = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(wl_work), WL_TAG);
+
+    if (!w)
+        return NULL;
+
+    w->work_item = IoAllocateWorkItem(wl.ctldev);
+    if (!w->work_item) {
+        ExFreePoolWithTag(w, WL_TAG);
+        return NULL;
+    }
+
+    return w;
+}
+
+static void free_work(wl_work* w) {
+    IoFreeWorkItem(w->work_item);
+    ExFreePoolWithTag(w, WL_TAG);
+}
+
 _Function_class_(IO_WORKITEM_ROUTINE)
 static void __stdcall work_routine(PDEVICE_OBJECT DeviceObject, PVOID context) {
     wl_work* w = context;
@@ -298,23 +318,22 @@ static void __stdcall work_routine(PDEVICE_OBJECT DeviceObject, PVOID context) {
     if (w->unregister && w->notify)
         IoUnregisterPlugPlayNotificationEx(w->notify);
 
-    IoFreeWorkItem(w->work_item);
-    ExFreePoolWithTag(w, WL_TAG);
+    free_work(w);
 
     ObDereferenceObject(devobj);
 }
 
+/* Queues the volume's work item, allocated when it was opened: the two PnP paths that need it
+ * (teardown after a surprise removal; unregistering the notification after a teardown from the
+ * callback) must not fail for want of memory, and a volume takes at most one of them (a teardown
+ * makes later notifications return early). */
 static bool queue_work(wl_volume* vol, bool teardown, bool unregister, PVOID notify) {
-    wl_work* w = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(wl_work), WL_TAG);
+    wl_work* w = InterlockedExchangePointer(&vol->work, NULL);
 
     if (!w)
+        w = alloc_work();       // not expected: the preallocated one is used at most once
+    if (!w)
         return false;
-
-    w->work_item = IoAllocateWorkItem(wl.ctldev);
-    if (!w->work_item) {
-        ExFreePoolWithTag(w, WL_TAG);
-        return false;
-    }
 
     w->vol = vol;
     w->teardown = teardown;
@@ -443,6 +462,11 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h) {
 }
 
 static void free_volume_resources(wl_volume* vol) {
+    wl_work* w = InterlockedExchangePointer(&vol->work, NULL);
+
+    if (w)
+        free_work(w);           // not needed (a work item in flight has taken it already)
+
     wl_stop_workers(vol);
 
     if (vol->crypto) {
@@ -513,7 +537,13 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     // from here on, every request fails
     InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
 
-    Status = mountmgr_delete_points(vol);
+    // a drive letter left behind would point at nothing: retry while memory is short
+    for (int tries = 0; ; tries++) {
+        Status = mountmgr_delete_points(vol);
+        if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 39)
+            break;
+        sleep_ms(50);
+    }
     if (!NT_SUCCESS(Status))
         LOG("volume %lu: IOCTL_MOUNTMGR_DELETE_POINTS returned %08lx\n", vol->number, Status);
 
@@ -554,6 +584,17 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     ObDereferenceObject(devobj);
 
     return STATUS_SUCCESS;
+}
+
+// The number of open volumes, read under the list lock (opens insert under it).
+ULONG wl_count_volumes(void) {
+    ULONG n;
+
+    lock_list_shared();
+    n = wl.num_volumes;
+    unlock_list();
+
+    return n;
 }
 
 void wl_close_all(bool force) {
@@ -882,8 +923,15 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     RtlCopyMemory(req, Irp->AssociatedIrp.SystemBuffer, sizeof(winluks_open_request));
     RtlSecureZeroMemory(Irp->AssociatedIrp.SystemBuffer, sizeof(winluks_open_request));
 
-    if (!wl.selftest_ok) {
-        Status = STATUS_INTERNAL_ERROR;
+    Status = wl_ensure_selftest();
+    if (!NT_SUCCESS(Status))
+        goto end;
+
+    /* With fast startup, "shut down" hibernates the kernel: the volume would stay mounted, and
+     * its key would be written to the hibernation file. And no opens while the system is on
+     * its way out of S0 (power.c closes everything then). */
+    if (InterlockedCompareExchange(&wl.leaving_s0, 0, 0) || wl_fast_startup_on()) {
+        Status = STATUS_POWER_STATE_INVALID;
         goto end;
     }
 
@@ -1038,8 +1086,9 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
             goto end;
     }
 
+    vol->work = alloc_work();
     vol->crypto = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(luks_crypto_ctx), WL_TAG);
-    if (!vol->crypto) {
+    if (!vol->work || !vol->crypto) {
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto end;
     }
@@ -1112,6 +1161,10 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     if (NT_SUCCESS(Status) && wl.shutting_down)
         Status = STATUS_SYSTEM_SHUTDOWN;
 
+    // power.c sets leaving_s0 before it looks at the list: one of us sees the other
+    if (NT_SUCCESS(Status) && InterlockedCompareExchange(&wl.leaving_s0, 0, 0))
+        Status = STATUS_POWER_STATE_INVALID;
+
     if (NT_SUCCESS(Status)) {
         InsertTailList(&wl.volumes, &vol->list_entry);
         wl.num_volumes++;
@@ -1122,22 +1175,43 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     unlock_list();
 
     if (!NT_SUCCESS(Status)) {
-        LOG("volume %lu: already open (%08lx)\n", vol->number, Status);
+        LOG("volume %lu: not opened (%08lx)\n", vol->number, Status);
         goto end;
     }
 
     devobj->Flags &= ~DO_DEVICE_INITIALIZING;
 
+    /* An open either works fully or not at all: without the PnP notification removing the disk
+     * wouldn't be handled; without the mount manager knowing the volume it would have no drive
+     * letter or volume name. Both can fail for want of memory: undo the open then. */
     Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, vol->lower_fo, wl.drvobj, pnp_callback, vol,
                                             &vol->pnp_notify);
     if (!NT_SUCCESS(Status)) {
         LOG("volume %lu: IoRegisterPlugPlayNotification returned %08lx\n", vol->number, Status);
         vol->pnp_notify = NULL;
+    } else {
+        for (int tries = 0; ; tries++) {
+            Status = mountmgr_arrival(vol);
+            if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 9)
+                break;
+            sleep_ms(50);
+        }
+
+        if (!NT_SUCCESS(Status))
+            LOG("volume %lu: IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION returned %08lx\n", vol->number, Status);
     }
 
-    Status = mountmgr_arrival(vol);
-    if (!NT_SUCCESS(Status))
-        LOG("volume %lu: IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION returned %08lx\n", vol->number, Status);
+    if (!NT_SUCCESS(Status)) {
+        NTSTATUS open_status = Status;
+
+        // nothing is mounted yet, so a forced teardown doesn't fail; vol is gone afterwards
+        Status = wl_teardown(vol, true, false, false);
+        if (!NT_SUCCESS(Status))
+            LOG("volume %lu: undoing the open: %08lx\n", vol->number, Status);
+
+        Status = open_status;
+        goto end;
+    }
 
     LOG("volume %lu: opened %wZ: LUKS%u, mode %u, %u-bit key, %lu/%lu-byte sectors, payload %I64x+%I64x%s%s%s%s\n", vol->number,
         &vol->lower_path, vol->luks_version, vol->mode, vol->key_bits, vol->enc_sector_size, vol->sector_size, vol->payload_offset,
@@ -1153,6 +1227,9 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
 
     RtlSecureZeroMemory(req, sizeof(winluks_open_request));
     ExFreePoolWithTag(req, WL_TAG);
+
+    // the key schedule and the AES-NI check ran on this (the caller's) stack
+    luks_burn_stack();
 
     return wl_complete(Irp, STATUS_SUCCESS, sizeof(winluks_open_reply));
 
@@ -1170,6 +1247,8 @@ end:
 
     RtlSecureZeroMemory(req, sizeof(winluks_open_request));
     ExFreePoolWithTag(req, WL_TAG);
+
+    luks_burn_stack();
 
     return wl_complete(Irp, Status, 0);
 }

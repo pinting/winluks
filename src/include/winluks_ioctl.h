@@ -68,9 +68,12 @@ typedef struct {
     uint32_t abi_version;
     uint32_t driver_version;        // major << 16 | minor << 8 | patch
     uint32_t hw_aes;                // AES-NI detected and in use
-    uint32_t selftest_ok;           // crypto known-answer tests passed at load
+    uint32_t selftest_ok;           // crypto known-answer tests passed
     uint32_t num_volumes;
-    uint32_t reserved[3];
+    uint32_t selftest_failed;       // they gave wrong results: nothing can be opened (neither flag: not run
+                                    // yet for want of memory; the next open runs them)
+    uint32_t power_closes;          // volumes closed before a power transition (hibernation) since the driver loaded
+    uint32_t reserved[1];
 } winluks_version_reply;
 
 typedef struct {

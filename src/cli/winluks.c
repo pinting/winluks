@@ -36,6 +36,16 @@ static void print_error(const char* what, DWORD err) {
     fprintf(stderr, "winluks: %s: %ls (error %lu)\n", what, msg, err);
 }
 
+static void fast_startup_message(void) {
+    fprintf(stderr,
+            "winluks: Windows' fast startup is on, so \"Shut down\" hibernates Windows: the container would stay\n"
+            "mounted, its key would be written to the hibernation file, and changes made to it elsewhere (Linux)\n"
+            "in the meantime would be corrupted. Turn fast startup off first, then open again:\n"
+            "  powercfg /hibernate off      (turns off hibernation, and with it fast startup), or\n"
+            "  Control Panel > Power Options > Choose what the power buttons do > clear \"Turn on fast startup\"\n"
+            "  (reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\" /v HiberbootEnabled /t REG_DWORD /d 0 /f)\n");
+}
+
 static int exit_code_for(DWORD err) {
     switch (err) {
         case ERROR_BUSY:
@@ -278,7 +288,8 @@ static int cmd_version(void) {
     }
 
     printf("driver %u.%u.%u, ABI %u, crypto self-test %s, AES-NI %s, %u volume(s) open\n", v.driver_version >> 16,
-           (v.driver_version >> 8) & 0xff, v.driver_version & 0xff, v.abi_version, v.selftest_ok ? "passed" : "FAILED",
+           (v.driver_version >> 8) & 0xff, v.driver_version & 0xff, v.abi_version,
+           v.selftest_ok ? "passed" : v.selftest_failed ? "FAILED" : "not run yet (no memory when the driver loaded; the next open runs it)",
            v.hw_aes ? "in use" : "not available", v.num_volumes);
 
     return v.abi_version == WINLUKS_ABI_VERSION ? EXIT_OK : EXIT_ERROR;
@@ -382,6 +393,13 @@ static int cmd_status(void) {
         return r;
 
     vols = get_volumes(ctl);
+    {
+        winluks_version_reply v;
+
+        if (!wl_driver_version(ctl, &v) && v.power_closes)
+            printf("%u volume(s) were closed before Windows went to sleep or hibernated (hibernation is on, so the\n"
+                   "hibernation file could have been written), since the driver was loaded\n", v.power_closes);
+    }
     CloseHandle(ctl);
 
     if (!vols) {
@@ -626,6 +644,11 @@ static int assign_letter(const WCHAR* devname, const open_opts* o, WCHAR* assign
         _snwprintf(link, 32, L"\\DosDevices\\%lc:", want);
         err = wl_mm_create_point(link, devname);
         if (err) {
+            if (o->letter) {
+                // asked for that letter (a script may rely on it): the caller closes the volume again
+                fprintf(stderr, "winluks: can't assign %lc: (error %lu)\n", want, err);
+                return exit_code_for(err);
+            }
             fprintf(stderr, "winluks: can't assign %lc: (error %lu); the volume is open without a drive letter\n", want, err);
             return EXIT_OK;
         }
@@ -722,6 +745,13 @@ static int cmd_open(int argc, WCHAR** argv) {
         return EXIT_ERROR;
     }
 
+    /* Before asking for the passphrase: the driver would refuse anyway. (WINLUKS_TEST_SKIP_POWER_CHECK
+     * leaves the refusal to the driver, so the tests can check that it does refuse.) */
+    if (!o.test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_POWER_CHECK") && wl_fast_startup_on()) {
+        fast_startup_message();
+        return EXIT_ERROR;
+    }
+
     hdr = calloc(1, sizeof(luks_header));
     if (!hdr)
         return EXIT_ERROR;
@@ -763,11 +793,13 @@ static int cmd_open(int argc, WCHAR** argv) {
             goto end;
         }
 
-        if (hdr->iv_32bit && hdr->iv_tweak + (len >> 9) > 0x100000000ULL) {
-            fprintf(stderr, "winluks: %s is only supported on containers smaller than 2 TiB\n", hdr->cipher_spec);
-            r = EXIT_UNSUPPORTED;
-            goto end;
-        }
+        // "plain" IVs are the sector number truncated to 32 bits, as in dm-crypt: past 2 TiB they
+        // repeat. That is the format (Linux reads and writes such containers the same way), so
+        // open it, but say what it means.
+        if (hdr->iv_32bit && hdr->iv_tweak + (len >> 9) > 0x100000000ULL)
+            fprintf(stderr, "winluks: warning: %s repeats its IVs every 2 TiB, so this container's data past 2 TiB is "
+                    "less well protected (as on Linux); re-encrypting it with %.*s-plain64 avoids that\n", hdr->cipher_spec,
+                    (int)(strrchr(hdr->cipher_spec, '-') ? strrchr(hdr->cipher_spec, '-') - hdr->cipher_spec : 0), hdr->cipher_spec);
     }
 
     pass = luks_secure_alloc(passcap);
@@ -793,6 +825,7 @@ static int cmd_open(int argc, WCHAR** argv) {
     }
 
     r = luks_unlock(hdr, wl_reader_read, &hrd, pass, passlen, o.key_slot, key, &key_len, &slot_used);
+    luks_burn_stack();          // the KDF's and the AF merge's leftovers below this frame
     luks_wipe(pass, passcap);
 
     if (r == LUKS_ERR_NOKEY) {
@@ -852,6 +885,7 @@ static int cmd_open(int argc, WCHAR** argv) {
 
     err = wl_driver_open(ctl, req, &reply);
     luks_wipe(req, sizeof(winluks_open_request));
+    luks_burn_stack();
 
     if (err) {
         switch (err) {
@@ -865,6 +899,13 @@ static int cmd_open(int argc, WCHAR** argv) {
             case ERROR_UNRECOGNIZED_VOLUME:
                 fprintf(stderr, "winluks: the driver didn't find the LUKS header it was told about\n");
                 break;
+            case ERROR_NOT_READY:       // STATUS_POWER_STATE_INVALID among others
+                if (wl_fast_startup_on())
+                    fast_startup_message();
+                else
+                    print_error("the driver refused to open the container (if Windows is going to sleep or hibernate, "
+                                "open it when it's back)", err);
+                break;
             default:
                 print_error("the driver refused to open the container", err);
                 break;
@@ -877,7 +918,16 @@ static int cmd_open(int argc, WCHAR** argv) {
     {
         WCHAR letter = 0, root[4], fsname[MAX_PATH + 1] = L"";
 
-        assign_letter((const WCHAR*)reply.device_name, &o, &letter);
+        r = assign_letter((const WCHAR*)reply.device_name, &o, &letter);
+        if (r) {
+            DWORD cerr = wl_driver_close(ctl, reply.volume_number, NULL, WINLUKS_CLOSE_FORCE);
+
+            if (cerr)
+                print_error("closing the volume again failed", cerr);
+            else
+                fprintf(stderr, "winluks: closed the volume again\n");
+            goto end;
+        }
 
         if (letter) {
             root[0] = letter;
