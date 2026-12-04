@@ -51,6 +51,19 @@
 #define STATUS_TRIM_READ_ZERO_NOT_SUPPORTED ((NTSTATUS)0xC0000472L)
 #endif
 
+/* The kernel's object types. ntoskrnl exports variables holding them (IoFileObjectType, ...);
+ * MinGW-w64's DDK headers declare those dllimport *and* as POBJECT_TYPE*, so *IoFileObjectType
+ * reads one level too deep: the first field of the type object, its TypeList.Flink. That is
+ * the type object itself only while the type's object list is empty, which it isn't when
+ * Windows maintains the lists (Driver Verifier does): then ObReferenceObjectByHandle gets a
+ * bogus type. These read the import slots, which hold the variables' addresses. */
+extern POBJECT_TYPE* __imp_IoFileObjectType;
+extern POBJECT_TYPE* __imp_IoDeviceObjectType;
+extern POBJECT_TYPE* __imp_PsThreadType;
+#define WL_FILE_TYPE   (*__imp_IoFileObjectType)
+#define WL_DEVICE_TYPE (*__imp_IoDeviceObjectType)
+#define WL_THREAD_TYPE (*__imp_PsThreadType)
+
 #ifndef IOCTL_VOLUME_IS_DYNAMIC
 #define IOCTL_VOLUME_IS_DYNAMIC     CTL_CODE(IOCTL_VOLUME_BASE, 18, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #endif

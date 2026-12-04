@@ -432,7 +432,7 @@ NTSTATUS wl_start_workers(wl_volume* vol) {
 
             Status = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, worker_thread, w);
             if (NT_SUCCESS(Status)) {
-                Status = ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, NULL, KernelMode, (void**)&w->thread, NULL);
+                Status = ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, WL_THREAD_TYPE, KernelMode, (void**)&w->thread, NULL);
                 ZwClose(h);
 
                 if (!NT_SUCCESS(Status)) {
