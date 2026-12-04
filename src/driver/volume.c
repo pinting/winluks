@@ -86,7 +86,7 @@ void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only) {
         return;
     }
 
-    Status = ObOpenObjectByPointer(devobj, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC, NULL, KernelMode, &h);
+    Status = ObOpenObjectByPointer(devobj, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC, WL_DEVICE_TYPE, KernelMode, &h);
     if (!NT_SUCCESS(Status)) {
         LOG("ObOpenObjectByPointer returned %08lx\n", Status);
         ExFreePoolWithTag(acl, WL_TAG);
@@ -901,7 +901,7 @@ static NTSTATUS lock_lower(wl_volume* vol) {
     {
         PFILE_OBJECT lfo;
 
-        Status = ObReferenceObjectByHandle(h, 0, *IoFileObjectType, KernelMode, (void**)&lfo, NULL);
+        Status = ObReferenceObjectByHandle(h, 0, WL_FILE_TYPE, KernelMode, (void**)&lfo, NULL);
         if (NT_SUCCESS(Status)) {
             if (lfo->DeviceObject != vol->lower_base) {
                 LOG("volume %lu: %wZ is a different device now\n", vol->number, &vol->lower_path);
