@@ -22,7 +22,7 @@ Acknowledgements
 
 * cryptsetup (https://gitlab.com/cryptsetup/cryptsetup) defines the LUKS formats WinLUKS
   reads (together with the LUKS1/LUKS2 on-disk format specifications) and is the oracle
-  of its tests (in the winvol repository), used as an external program. Linux's dm-crypt
+  of its tests (in the volume-drivers repository), used as an external program. Linux's dm-crypt
   defines the sector encryption and IV modes. WinLUKS implements both from their
   specifications and observable behaviour and contains no cryptsetup or Linux code, so
   neither cryptsetup's nor Linux's licence applies to it.

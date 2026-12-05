@@ -2,8 +2,7 @@
 
 > [!WARNING]
 > **Disclaimer:** This project is a mad and dangerous experiment!
-> I have never ever developed a file system in my whole life, but I
-> wanted a way to access a LUKS encrypted disk from Windows without
+> I wanted a way to access a LUKS encrypted disk from Windows without
 > booting up a Linux kernel. So I have been doing what the kiddos did
 > with that recently released triple A game: asking Claude to do it!
 > And not merely asking: I put an agent in a sandbox with a VM and run it
@@ -13,7 +12,7 @@
 > It may corrupt your file system! Use at your own risk!
 > Not affiliated with or endorsed by any company mentioned here.
 >
-> **WORK IN PROGRESS**
+> **WORK IN PROGRESS!**
 
 WinLUKS is the Windows counterpart of `cryptsetup open`. It opens Linux `cryptsetup` LUKS2
 and LUKS1 containers as ordinary Windows volumes, so NTFS, exFAT, FAT, or any other
@@ -37,7 +36,7 @@ closed volume 1
 The driver (`winluks.sys`) creates a volume device for each unlocked container. It isn't a
 filter driver or part of the boot path and Windows only loads it when a container is
 opened. [GOAL.md](GOAL.md) describes the design. The tests are in
-[winvol](https://github.com/pinting/winvol).
+[volume-drivers](https://github.com/pinting/volume-drivers).
 
 ## Supported
 
@@ -99,7 +98,7 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 
 ```bash
 sudo apt-get install -y gcc-mingw-w64-x86-64 cmake ninja-build osslsigncode openssl
-make        # dist/winluks.sys and dist/winluks.exe (BUILD_TYPE=Debug: a debug build)
+make
 ```
 
 ## Licence

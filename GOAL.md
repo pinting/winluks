@@ -268,7 +268,7 @@ IV rule: the IV of an encryption sector at payload byte
 * MinGW-w64 cross-build with CMake and Ninja (`make`). The driver
   links `ntoskrnl`, `hal` and `gcc` with `-nostdlib --subsystem,native`. Binaries are
   test-signed with a generated dev certificate (`osslsigncode -ph`).
-* The tests are a separate repository, winvol: unit tests of the crypto core and
+* The tests are a separate repository, volume-drivers: unit tests of the crypto core and
   libluks on the host, and an integration suite in a Windows VM.
 
 ## 5. Implementation phases
@@ -278,7 +278,7 @@ IV rule: the IV of an encryption sector at payload byte
 2. **Driver MVP.** Control device, open, close, the read/write/flush data path, the
    IOCTL whitelist and mount manager arrival. The CLI can open and close. Manual smoke
    test in the VM: NTFS on a cryptsetup-made container.
-3. **Integration test harness** (winvol). Disk images built rootless by cryptsetup, hot-plug or
+3. **Integration test harness** (volume-drivers). Disk images built rootless by cryptsetup, hot-plug or
    attach to the VM, deploy, run the steps, verify on the host.
 4. **Robustness.** Removal notifications, forced close, shutdown, unload gating, the
    pagefile refusal, Driver Verifier, the low-resources simulation and the
