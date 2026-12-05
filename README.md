@@ -35,18 +35,18 @@ closed volume 1
 ```
 
 The driver (`winluks.sys`) creates a volume device for each unlocked container. It isn't a
-filter driver or part of the boot path, and Windows only loads it when a container is
-opened. [GOAL.md](GOAL.md) describes the design, and the tests are in
+filter driver or part of the boot path and Windows only loads it when a container is
+opened. [GOAL.md](GOAL.md) describes the design. The tests are in
 [winvol](https://github.com/pinting/winvol).
 
 ## Supported
 
 * LUKS2 and LUKS1 with AES-128/192/256 in xts-plain64, xts-plain, cbc-essiv:sha256,
   cbc-plain64, or cbc-plain, with sector sizes from 512 to 4096 bytes
-* PBKDF2 (sha1, sha256, sha512), Argon2i, and Argon2id; key files; Unicode passphrases
+* PBKDF2 (sha1, sha256, sha512), Argon2i and Argon2id; key files; Unicode passphrases
 * Partitions (GPT, MBR) and whole disks; detached headers
 
-WinLUKS refuses other ciphers, dm-integrity, containers undergoing re-encryption, and
+WinLUKS refuses other ciphers, dm-integrity, containers undergoing re-encryption and
 unknown requirements. It does not create containers or change key slots; use cryptsetup
 for that.
 
@@ -77,7 +77,7 @@ winluks uninstall
 numbers change as disks come and go, scripts should use `UUID=` (or `PARTUUID=` with a
 detached header).
 
-`close` refuses to run while files or the raw volume are open, and "Safely remove" on the
+`close` refuses to run while files or the raw volume are open and "Safely remove" on the
 disk does the same. Pass `close --force` to close it anyway.
 
 Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 busy,
@@ -87,9 +87,9 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 
 * The volume key stays in kernel memory while a container is open, so a crash dump taken
   during that time can contain it.
-* When hibernation is enabled, `open` refuses to run while fast startup is on, and every
+* When hibernation is enabled, `open` refuses to run while fast startup is on and every
   volume is closed before Windows sleeps, hibernates, or shuts down.
-* WinLUKS volumes do not support shadow copies or paging, hibernation, and crash dump
+* WinLUKS volumes do not support shadow copies or paging, hibernation and crash dump
   files.
 * Disk Management shows a whole-disk container as an uninitialized disk; initializing it
   overwrites the LUKS header.
