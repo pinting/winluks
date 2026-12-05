@@ -1,8 +1,6 @@
 # WinLUKS
 
 > [!WARNING]
-> **WORK IN PROGRESS**
->
 > **Disclaimer:** This project is a mad and dangerous experiment!
 > I have never ever developed a file system in my whole life, but I
 > wanted a way to access a LUKS encrypted disk from Windows without
@@ -14,6 +12,8 @@
 > Everything is provided as is, with no warranty!
 > It may corrupt your file system! Use at your own risk!
 > Not affiliated with or endorsed by any company mentioned here.
+>
+> **WORK IN PROGRESS**
 
 WinLUKS is the Windows counterpart of `cryptsetup open`. It opens Linux `cryptsetup` LUKS2
 and LUKS1 containers as ordinary Windows volumes, so NTFS, exFAT, FAT, or any other
