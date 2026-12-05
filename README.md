@@ -1,6 +1,8 @@
 # WinLUKS
 
 > [!WARNING]
+> **WORK IN PROGRESS**
+>
 > **Disclaimer:** This project is a mad and dangerous experiment!
 > I have never ever developed a file system in my whole life, but I
 > wanted a way to access a LUKS encrypted disk from Windows without
