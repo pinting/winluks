@@ -14,8 +14,10 @@
 >
 > **WORK IN PROGRESS!**
 
+![Opening a LUKS2 disk containing an ext4 file system on Windows with WinLUKS and WinExt4](screenshot.png)
+
 WinLUKS is the Windows counterpart of `cryptsetup open`. It opens Linux `cryptsetup` LUKS2
-and LUKS1 containers as ordinary Windows volumes, so NTFS, exFAT, FAT, or any other
+and LUKS1 containers as ordinary Windows volumes, so NTFS, exFAT, FAT or any other
 Windows file system can mount on the decrypted data. Because it uses dm-crypt's on-disk
 format, a container opens on either system.
 
@@ -41,7 +43,7 @@ opened. [GOAL.md](GOAL.md) describes the design. The tests are in
 ## Supported
 
 * LUKS2 and LUKS1 with AES-128/192/256 in xts-plain64, xts-plain, cbc-essiv:sha256,
-  cbc-plain64, or cbc-plain, with sector sizes from 512 to 4096 bytes
+  cbc-plain64 or cbc-plain, with sector sizes from 512 to 4096 bytes
 * PBKDF2 (sha1, sha256, sha512), Argon2i and Argon2id; key files; Unicode passphrases
 * Partitions (GPT, MBR) and whole disks; detached headers
 
@@ -72,7 +74,7 @@ winluks uninstall
 ```
 
 `<device>` can be `diskNpM` or `diskN` (as `winluks list` shows them), `\\.\PhysicalDriveN`,
-`UUID=<luks uuid>`, `PARTUUID=<GPT partition GUID>`, or an NT device path. Because disk
+`UUID=<luks uuid>`, `PARTUUID=<GPT partition GUID>` or an NT device path. Because disk
 numbers change as disks come and go, scripts should use `UUID=` (or `PARTUUID=` with a
 detached header).
 
@@ -87,7 +89,7 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * The volume key stays in kernel memory while a container is open, so a crash dump taken
   during that time can contain it.
 * When hibernation is enabled, `open` refuses to run while fast startup is on and every
-  volume is closed before Windows sleeps, hibernates, or shuts down.
+  volume is closed before Windows sleeps, hibernates or shuts down.
 * WinLUKS volumes do not support shadow copies or paging, hibernation and crash dump
   files.
 * Disk Management shows a whole-disk container as an uninitialized disk; initializing it
@@ -100,6 +102,52 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 sudo apt-get install -y gcc-mingw-w64-x86-64 cmake ninja-build osslsigncode openssl
 make
 ```
+
+## Installing
+
+Copy `winluks.exe` and `winluks.sys` from `dist/` into one folder on the Windows machine
+(for example `C:\winluks`).
+
+1. Back up the disk you want to open. Open it with `--readonly` until you trust the driver.
+2. If BitLocker protects the system drive, suspend it first (`manage-bde -protectors -disable C:`),
+   otherwise changing the boot configuration can trigger BitLocker recovery.
+3. Turn off Secure Boot in the UEFI firmware settings. Windows doesn't allow test signing
+   while Secure Boot is on.
+4. From an elevated prompt, turn on test signing and restart:
+
+   ```
+   bcdedit /set testsigning on
+   shutdown /r /t 0
+   ```
+
+5. Turn off Fast Startup (Control Panel > Power Options > Choose what the power buttons do)
+   or hibernation as a whole (`powercfg /h off`); `open` refuses to run while Fast Startup is on.
+6. Optionally exclude the folder from Microsoft Defender so it doesn't quarantine the
+   freshly built binaries: `Add-MpPreference -ExclusionPath C:\winluks` (PowerShell).
+7. Install the driver from an elevated prompt:
+
+   ```
+   C:\winluks\winluks.exe install C:\winluks\winluks.sys
+   ```
+
+   This copies `winluks.sys` to `C:\Windows\System32\drivers`, registers it as a demand-start
+   kernel driver, starts it and prints the driver version and self-test result. Windows loads
+   it on later boots only when a container is opened. No reboot is needed.
+
+8. Open a container:
+
+   ```
+   winluks list
+   winluks open disk1p1 --readonly
+   ```
+
+To open ext4 file systems inside containers, also install
+[WinExt4](https://github.com/pinting/winext4): it mounts the ext4 volume WinLUKS creates
+and gives it a drive letter.
+
+To uninstall, close every volume (`winluks close --all`) and run `winluks uninstall`. Turn
+test signing off again with `bcdedit /set testsigning off` once no test-signed driver is
+installed.
 
 ## Licence
 
