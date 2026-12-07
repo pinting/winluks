@@ -37,8 +37,7 @@ closed volume 1
 
 The driver (`winluks.sys`) creates a volume device for each unlocked container. It isn't a
 filter driver or part of the boot path and Windows only loads it when a container is
-opened. [GOAL.md](GOAL.md) describes the design. The tests are in
-[volume-drivers](https://github.com/pinting/volume-drivers).
+opened. The tests are in [volume-drivers](https://github.com/pinting/volume-drivers).
 
 ## Supported
 
