@@ -63,12 +63,43 @@ target_compile_options(luks PRIVATE -Wall -Wno-unused-parameter)
 # --------------------------------------
 # winluks.exe
 
-if(EXISTS ${CMAKE_SOURCE_DIR}/cli/winluks.c)
-    add_executable(winluks-cli cli/winluks.c cli/winapi.c cli/winluks.rc)
+if(EXISTS ${CMAKE_SOURCE_DIR}/cli/main.c)
+    add_executable(winluks-cli
+        cli/main.c
+        cli/util.c
+        cli/input.c
+        cli/cmd_info.c
+        cli/cmd_open.c
+        cli/cmd_close.c
+        cli/cmd_service.c
+        cli/winapi_driver.c
+        cli/winapi_reader.c
+        cli/winapi_device.c
+        cli/winapi_mount.c
+        cli/winluks.rc)
     set_target_properties(winluks-cli PROPERTIES OUTPUT_NAME winluks)
     target_include_directories(winluks-cli PRIVATE ${COMMON_INC} ${CMAKE_SOURCE_DIR}/cli)
     target_compile_definitions(winluks-cli PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     target_compile_options(winluks-cli PRIVATE -Wall -Wextra -Wno-unused-parameter -municode)
     target_link_options(winluks-cli PRIVATE -municode -static -static-libgcc)
     target_link_libraries(winluks-cli luks setupapi advapi32 user32 shell32 powrprof)
+endif()
+
+# --------------------------------------
+# winlukstray.exe
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/gui/main.c)
+    add_executable(winluks-tray WIN32
+        gui/main.c
+        gui/runner.c
+        gui/json.c
+        gui/dialog.c
+        gui/actions.c
+        gui/winlukstray.rc)
+    set_target_properties(winluks-tray PROPERTIES OUTPUT_NAME winlukstray)
+    target_include_directories(winluks-tray PRIVATE ${CMAKE_SOURCE_DIR}/gui)
+    target_compile_definitions(winluks-tray PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    target_compile_options(winluks-tray PRIVATE -Wall -Wextra -Wno-unused-parameter -municode)
+    target_link_options(winluks-tray PRIVATE -mwindows -municode -static -static-libgcc)
+    target_link_libraries(winluks-tray user32 gdi32 shell32)
 endif()

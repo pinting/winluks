@@ -28,7 +28,10 @@
 
 #define WL_MAX_WORKERS          8
 #define WL_SLOTS                2           // write pipelining depth per worker
-#define WL_CHUNK                (256 * 1024)
+#define WL_CHUNK                (512 * 1024)
+#define WL_INLINE_READ_MAX      (64 * 1024)
+#define WL_FAST_WRITE_CHUNK     (64 * 1024)
+#define WL_FAST_SLOTS           32
 #define WL_LOG_SIZE             (64 * 1024)
 
 #ifndef MdlMappingNoExecute
@@ -89,6 +92,18 @@ typedef struct {
 } wl_slot;
 
 typedef struct _wl_volume wl_volume;
+
+typedef struct _wl_fast_slot {
+    LIST_ENTRY link;
+    wl_volume* vol;
+    PIRP orig_irp;
+    uint8_t* buf;               // WL_FAST_WRITE_CHUNK bytes, non-paged
+    PMDL full_mdl;
+    PMDL part_mdl;
+    PIRP irp;
+    uint64_t offset;
+    ULONG length;
+} wl_fast_slot;
 
 struct _wl_worker {
     wl_volume* vol;
@@ -158,6 +173,12 @@ struct _wl_volume {
     volatile LONG quit;
     ULONG num_workers;
     wl_worker workers[WL_MAX_WORKERS];
+
+    // inline async write fast-path slots (<= WL_FAST_WRITE_CHUNK)
+    KSPIN_LOCK fast_lock;
+    LIST_ENTRY fast_free;
+    ULONG num_fast_slots;
+    wl_fast_slot fast_slots[WL_FAST_SLOTS];
 
     // statistics
     volatile LONG64 reads, writes, flushes, errors, bytes_read, bytes_written;

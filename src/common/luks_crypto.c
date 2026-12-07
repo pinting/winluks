@@ -59,6 +59,19 @@ bool luks_crypto_have_hw(void) {
 void luks_secure_zero(void* p, size_t len) {
     volatile uint8_t* v = (volatile uint8_t*)p;
 
+    while (len >= 8 && ((uintptr_t)v & 7)) {
+        *v++ = 0;
+        len--;
+    }
+    {
+        volatile uint64_t* v64 = (volatile uint64_t*)v;
+
+        while (len >= 8) {
+            *v64++ = 0;
+            len -= 8;
+        }
+        v = (volatile uint8_t*)v64;
+    }
     while (len--) {
         *v++ = 0;
     }
@@ -680,109 +693,242 @@ static void aesni_decrypt_blocks(const uint8_t* drk, unsigned int nr, const uint
 
 // Multiplies the XTS tweak by x in GF(2^128) (little-endian convention).
 LUKS_AESNI_FN
-static __inline __m128i aesni_xts_mul2(__m128i t) {
+static __inline __m128i aesni_xts_mul2(__m128i t, __m128i mask) {
     __m128i carry = _mm_srai_epi32(t, 31);
 
     carry = _mm_shuffle_epi32(carry, 0x93);
-    carry = _mm_and_si128(carry, _mm_set_epi32(1, 1, 1, 0x87));
+    carry = _mm_and_si128(carry, mask);
 
     return _mm_xor_si128(_mm_slli_epi32(t, 1), carry);
 }
 
 LUKS_AESNI_FN
-static void aesni_xts_sector(const luks_crypto_ctx* ctx, bool encrypt, uint64_t iv, const uint8_t* in, uint8_t* out) {
+static __inline __m128i aesni_encrypt_one(const uint8_t* rk, unsigned int nr, __m128i b) {
+    unsigned int r;
+
+    b = _mm_xor_si128(b, _mm_loadu_si128((const __m128i*)rk));
+    for (r = 1; r < nr; r++) {
+        b = _mm_aesenc_si128(b, _mm_loadu_si128((const __m128i*)(rk + (r * 16))));
+    }
+    return _mm_aesenclast_si128(b, _mm_loadu_si128((const __m128i*)(rk + (nr * 16))));
+}
+
+// Processes len bytes (a multiple of ctx->sector_size) with 8-way pipelined AES-NI XTS.
+// Round keys are read directly from ctx (never copied to the stack); XMM0-15 and tweaks
+// are wiped once at exit rather than per sector.
+LUKS_AESNI_FN
+static void aesni_xts_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t start_iv,
+                              const uint8_t* in, uint8_t* out, size_t len) {
     const uint8_t* rkb = encrypt ? ctx->enc_rk : ctx->dec_rk;
-    __m128i k[LUKS_AES_MAX_ROUNDS + 1];
-    __m128i t;
-    unsigned int nr = ctx->num_rounds, r;
-    size_t nblocks = ctx->sector_size / 16;
-    uint8_t ivb[16];
+    const unsigned int nr = ctx->num_rounds;
+    const unsigned int anr = ctx->aux_rounds;
+    const size_t sec_size = ctx->sector_size;
+    const size_t sec_blocks = sec_size / 16;
+    const __m128i mul_mask = _mm_set_epi32(1, 1, 1, 0x87);
+    const __m128i rk0 = _mm_loadu_si128((const __m128i*)rkb);
+    const __m128i rklast = _mm_loadu_si128((const __m128i*)(rkb + (nr * 16)));
+    __m128i tw[8];
+    uint64_t iv = start_iv;
 
-    memset(ivb, 0, sizeof(ivb));
-    ivb[0] = (uint8_t)iv;
-    ivb[1] = (uint8_t)(iv >> 8);
-    ivb[2] = (uint8_t)(iv >> 16);
-    ivb[3] = (uint8_t)(iv >> 24);
-    ivb[4] = (uint8_t)(iv >> 32);
-    ivb[5] = (uint8_t)(iv >> 40);
-    ivb[6] = (uint8_t)(iv >> 48);
-    ivb[7] = (uint8_t)(iv >> 56);
-
-    // tweak = E_K2(iv)
-    {
-        unsigned int anr = ctx->aux_rounds;
-
-        t = _mm_xor_si128(_mm_loadu_si128((const __m128i*)ivb), _mm_loadu_si128((const __m128i*)ctx->aux_rk));
-
-        for (r = 1; r < anr; r++) {
-            t = _mm_aesenc_si128(t, _mm_loadu_si128((const __m128i*)(ctx->aux_rk + (r * 16))));
-        }
-
-        t = _mm_aesenclast_si128(t, _mm_loadu_si128((const __m128i*)(ctx->aux_rk + (anr * 16))));
-    }
-
-    for (r = 0; r <= nr; r++) {
-        k[r] = _mm_loadu_si128((const __m128i*)(rkb + (r * 16)));
-    }
-
-    while (nblocks >= 4) {
-        __m128i t0 = t, t1, t2, t3;
-        __m128i b0, b1, b2, b3;
-
-        t1 = aesni_xts_mul2(t0);
-        t2 = aesni_xts_mul2(t1);
-        t3 = aesni_xts_mul2(t2);
-        t = aesni_xts_mul2(t3);
-
-        b0 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)in), t0), k[0]);
-        b1 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 16)), t1), k[0]);
-        b2 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 32)), t2), k[0]);
-        b3 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 48)), t3), k[0]);
+    while (len >= sec_size) {
+        __m128i t = aesni_encrypt_one(ctx->aux_rk, anr, _mm_set_epi64x(0, (long long)iv));
+        size_t nblocks = sec_blocks;
 
         if (encrypt) {
-            for (r = 1; r < nr; r++) {
-                b0 = _mm_aesenc_si128(b0, k[r]);
-                b1 = _mm_aesenc_si128(b1, k[r]);
-                b2 = _mm_aesenc_si128(b2, k[r]);
-                b3 = _mm_aesenc_si128(b3, k[r]);
-            }
+            while (nblocks >= 8) {
+                __m128i b0, b1, b2, b3, b4, b5, b6, b7;
+                unsigned int r;
 
-            b0 = _mm_aesenclast_si128(b0, k[nr]);
-            b1 = _mm_aesenclast_si128(b1, k[nr]);
-            b2 = _mm_aesenclast_si128(b2, k[nr]);
-            b3 = _mm_aesenclast_si128(b3, k[nr]);
+                tw[0] = t;
+                tw[1] = aesni_xts_mul2(tw[0], mul_mask);
+                tw[2] = aesni_xts_mul2(tw[1], mul_mask);
+                tw[3] = aesni_xts_mul2(tw[2], mul_mask);
+                tw[4] = aesni_xts_mul2(tw[3], mul_mask);
+                tw[5] = aesni_xts_mul2(tw[4], mul_mask);
+                tw[6] = aesni_xts_mul2(tw[5], mul_mask);
+                tw[7] = aesni_xts_mul2(tw[6], mul_mask);
+                t = aesni_xts_mul2(tw[7], mul_mask);
+
+                b0 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 0)), tw[0]), rk0);
+                b1 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 16)), tw[1]), rk0);
+                b2 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 32)), tw[2]), rk0);
+                b3 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 48)), tw[3]), rk0);
+                b4 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 64)), tw[4]), rk0);
+                b5 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 80)), tw[5]), rk0);
+                b6 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 96)), tw[6]), rk0);
+                b7 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 112)), tw[7]), rk0);
+
+                for (r = 1; r < nr; r++) {
+                    __m128i rk = _mm_loadu_si128((const __m128i*)(rkb + (r * 16)));
+                    b0 = _mm_aesenc_si128(b0, rk);
+                    b1 = _mm_aesenc_si128(b1, rk);
+                    b2 = _mm_aesenc_si128(b2, rk);
+                    b3 = _mm_aesenc_si128(b3, rk);
+                    b4 = _mm_aesenc_si128(b4, rk);
+                    b5 = _mm_aesenc_si128(b5, rk);
+                    b6 = _mm_aesenc_si128(b6, rk);
+                    b7 = _mm_aesenc_si128(b7, rk);
+                }
+
+                _mm_storeu_si128((__m128i*)(out + 0), _mm_xor_si128(_mm_aesenclast_si128(b0, rklast), tw[0]));
+                _mm_storeu_si128((__m128i*)(out + 16), _mm_xor_si128(_mm_aesenclast_si128(b1, rklast), tw[1]));
+                _mm_storeu_si128((__m128i*)(out + 32), _mm_xor_si128(_mm_aesenclast_si128(b2, rklast), tw[2]));
+                _mm_storeu_si128((__m128i*)(out + 48), _mm_xor_si128(_mm_aesenclast_si128(b3, rklast), tw[3]));
+                _mm_storeu_si128((__m128i*)(out + 64), _mm_xor_si128(_mm_aesenclast_si128(b4, rklast), tw[4]));
+                _mm_storeu_si128((__m128i*)(out + 80), _mm_xor_si128(_mm_aesenclast_si128(b5, rklast), tw[5]));
+                _mm_storeu_si128((__m128i*)(out + 96), _mm_xor_si128(_mm_aesenclast_si128(b6, rklast), tw[6]));
+                _mm_storeu_si128((__m128i*)(out + 112), _mm_xor_si128(_mm_aesenclast_si128(b7, rklast), tw[7]));
+
+                in += 128;
+                out += 128;
+                nblocks -= 8;
+            }
         } else {
-            for (r = 1; r < nr; r++) {
-                b0 = _mm_aesdec_si128(b0, k[r]);
-                b1 = _mm_aesdec_si128(b1, k[r]);
-                b2 = _mm_aesdec_si128(b2, k[r]);
-                b3 = _mm_aesdec_si128(b3, k[r]);
-            }
+            while (nblocks >= 8) {
+                __m128i b0, b1, b2, b3, b4, b5, b6, b7;
+                unsigned int r;
 
-            b0 = _mm_aesdeclast_si128(b0, k[nr]);
-            b1 = _mm_aesdeclast_si128(b1, k[nr]);
-            b2 = _mm_aesdeclast_si128(b2, k[nr]);
-            b3 = _mm_aesdeclast_si128(b3, k[nr]);
+                tw[0] = t;
+                tw[1] = aesni_xts_mul2(tw[0], mul_mask);
+                tw[2] = aesni_xts_mul2(tw[1], mul_mask);
+                tw[3] = aesni_xts_mul2(tw[2], mul_mask);
+                tw[4] = aesni_xts_mul2(tw[3], mul_mask);
+                tw[5] = aesni_xts_mul2(tw[4], mul_mask);
+                tw[6] = aesni_xts_mul2(tw[5], mul_mask);
+                tw[7] = aesni_xts_mul2(tw[6], mul_mask);
+                t = aesni_xts_mul2(tw[7], mul_mask);
+
+                b0 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 0)), tw[0]), rk0);
+                b1 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 16)), tw[1]), rk0);
+                b2 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 32)), tw[2]), rk0);
+                b3 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 48)), tw[3]), rk0);
+                b4 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 64)), tw[4]), rk0);
+                b5 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 80)), tw[5]), rk0);
+                b6 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 96)), tw[6]), rk0);
+                b7 = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)(in + 112)), tw[7]), rk0);
+
+                for (r = 1; r < nr; r++) {
+                    __m128i rk = _mm_loadu_si128((const __m128i*)(rkb + (r * 16)));
+                    b0 = _mm_aesdec_si128(b0, rk);
+                    b1 = _mm_aesdec_si128(b1, rk);
+                    b2 = _mm_aesdec_si128(b2, rk);
+                    b3 = _mm_aesdec_si128(b3, rk);
+                    b4 = _mm_aesdec_si128(b4, rk);
+                    b5 = _mm_aesdec_si128(b5, rk);
+                    b6 = _mm_aesdec_si128(b6, rk);
+                    b7 = _mm_aesdec_si128(b7, rk);
+                }
+
+                _mm_storeu_si128((__m128i*)(out + 0), _mm_xor_si128(_mm_aesdeclast_si128(b0, rklast), tw[0]));
+                _mm_storeu_si128((__m128i*)(out + 16), _mm_xor_si128(_mm_aesdeclast_si128(b1, rklast), tw[1]));
+                _mm_storeu_si128((__m128i*)(out + 32), _mm_xor_si128(_mm_aesdeclast_si128(b2, rklast), tw[2]));
+                _mm_storeu_si128((__m128i*)(out + 48), _mm_xor_si128(_mm_aesdeclast_si128(b3, rklast), tw[3]));
+                _mm_storeu_si128((__m128i*)(out + 64), _mm_xor_si128(_mm_aesdeclast_si128(b4, rklast), tw[4]));
+                _mm_storeu_si128((__m128i*)(out + 80), _mm_xor_si128(_mm_aesdeclast_si128(b5, rklast), tw[5]));
+                _mm_storeu_si128((__m128i*)(out + 96), _mm_xor_si128(_mm_aesdeclast_si128(b6, rklast), tw[6]));
+                _mm_storeu_si128((__m128i*)(out + 112), _mm_xor_si128(_mm_aesdeclast_si128(b7, rklast), tw[7]));
+
+                in += 128;
+                out += 128;
+                nblocks -= 8;
+            }
         }
 
-        _mm_storeu_si128((__m128i*)out, _mm_xor_si128(b0, t0));
-        _mm_storeu_si128((__m128i*)(out + 16), _mm_xor_si128(b1, t1));
-        _mm_storeu_si128((__m128i*)(out + 32), _mm_xor_si128(b2, t2));
-        _mm_storeu_si128((__m128i*)(out + 48), _mm_xor_si128(b3, t3));
-
-        in += 64;
-        out += 64;
-        nblocks -= 4;
+        len -= sec_size;
+        iv += ctx->iv_step;
     }
 
-    // sector sizes are multiples of 512, so nblocks is always a multiple of 4 here
+    luks_secure_zero(tw, sizeof(tw));
+    luks_clear_xmm();
+}
 
-    for (r = 0; r <= nr; r++) {
-        k[r] = _mm_setzero_si128();
+LUKS_AESNI_FN
+static void aesni_cbc_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t start_iv,
+                              const uint8_t* in, uint8_t* out, size_t len) {
+    const uint8_t* rkb = encrypt ? ctx->enc_rk : ctx->dec_rk;
+    const unsigned int nr = ctx->num_rounds;
+    const size_t sec_size = ctx->sector_size;
+    const size_t sec_blocks = sec_size / 16;
+    const bool essiv = ctx->mode == LUKS_MODE_CBC_ESSIV_SHA256;
+    const __m128i rk0 = _mm_loadu_si128((const __m128i*)rkb);
+    const __m128i rklast = _mm_loadu_si128((const __m128i*)(rkb + (nr * 16)));
+    uint64_t iv = start_iv;
+
+    while (len >= sec_size) {
+        __m128i prev = _mm_set_epi64x(0, (long long)iv);
+        size_t nblocks = sec_blocks;
+
+        if (essiv)
+            prev = aesni_encrypt_one(ctx->aux_rk, ctx->aux_rounds, prev);
+
+        if (encrypt) {
+            while (nblocks > 0) {
+                unsigned int r;
+                __m128i b = _mm_xor_si128(_mm_xor_si128(_mm_loadu_si128((const __m128i*)in), prev), rk0);
+
+                for (r = 1; r < nr; r++) {
+                    b = _mm_aesenc_si128(b, _mm_loadu_si128((const __m128i*)(rkb + (r * 16))));
+                }
+                prev = _mm_aesenclast_si128(b, rklast);
+                _mm_storeu_si128((__m128i*)out, prev);
+
+                in += 16;
+                out += 16;
+                nblocks--;
+            }
+        } else {
+            while (nblocks >= 8) {
+                unsigned int r;
+                __m128i c0 = _mm_loadu_si128((const __m128i*)(in + 0));
+                __m128i c1 = _mm_loadu_si128((const __m128i*)(in + 16));
+                __m128i c2 = _mm_loadu_si128((const __m128i*)(in + 32));
+                __m128i c3 = _mm_loadu_si128((const __m128i*)(in + 48));
+                __m128i c4 = _mm_loadu_si128((const __m128i*)(in + 64));
+                __m128i c5 = _mm_loadu_si128((const __m128i*)(in + 80));
+                __m128i c6 = _mm_loadu_si128((const __m128i*)(in + 96));
+                __m128i c7 = _mm_loadu_si128((const __m128i*)(in + 112));
+
+                __m128i b0 = _mm_xor_si128(c0, rk0);
+                __m128i b1 = _mm_xor_si128(c1, rk0);
+                __m128i b2 = _mm_xor_si128(c2, rk0);
+                __m128i b3 = _mm_xor_si128(c3, rk0);
+                __m128i b4 = _mm_xor_si128(c4, rk0);
+                __m128i b5 = _mm_xor_si128(c5, rk0);
+                __m128i b6 = _mm_xor_si128(c6, rk0);
+                __m128i b7 = _mm_xor_si128(c7, rk0);
+
+                for (r = 1; r < nr; r++) {
+                    __m128i rk = _mm_loadu_si128((const __m128i*)(rkb + (r * 16)));
+                    b0 = _mm_aesdec_si128(b0, rk);
+                    b1 = _mm_aesdec_si128(b1, rk);
+                    b2 = _mm_aesdec_si128(b2, rk);
+                    b3 = _mm_aesdec_si128(b3, rk);
+                    b4 = _mm_aesdec_si128(b4, rk);
+                    b5 = _mm_aesdec_si128(b5, rk);
+                    b6 = _mm_aesdec_si128(b6, rk);
+                    b7 = _mm_aesdec_si128(b7, rk);
+                }
+
+                _mm_storeu_si128((__m128i*)(out + 0), _mm_xor_si128(_mm_aesdeclast_si128(b0, rklast), prev));
+                _mm_storeu_si128((__m128i*)(out + 16), _mm_xor_si128(_mm_aesdeclast_si128(b1, rklast), c0));
+                _mm_storeu_si128((__m128i*)(out + 32), _mm_xor_si128(_mm_aesdeclast_si128(b2, rklast), c1));
+                _mm_storeu_si128((__m128i*)(out + 48), _mm_xor_si128(_mm_aesdeclast_si128(b3, rklast), c2));
+                _mm_storeu_si128((__m128i*)(out + 64), _mm_xor_si128(_mm_aesdeclast_si128(b4, rklast), c3));
+                _mm_storeu_si128((__m128i*)(out + 80), _mm_xor_si128(_mm_aesdeclast_si128(b5, rklast), c4));
+                _mm_storeu_si128((__m128i*)(out + 96), _mm_xor_si128(_mm_aesdeclast_si128(b6, rklast), c5));
+                _mm_storeu_si128((__m128i*)(out + 112), _mm_xor_si128(_mm_aesdeclast_si128(b7, rklast), c6));
+                prev = c7;
+
+                in += 128;
+                out += 128;
+                nblocks -= 8;
+            }
+        }
+
+        len -= sec_size;
+        iv += ctx->iv_step;
     }
-    luks_secure_zero(k, sizeof(k));
-    t = _mm_setzero_si128();
-    (void)t;
+
     luks_clear_xmm();
 }
 #endif
@@ -971,23 +1117,25 @@ static void crypt_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t sta
 
 #ifdef LUKS_X86
     use_hw = use_hw && have_aesni;
+    if (use_hw) {
+        if (ctx->mode == LUKS_MODE_XTS_PLAIN64)
+            aesni_xts_sectors(ctx, encrypt, start_iv, in, out, len);
+        else
+            aesni_cbc_sectors(ctx, encrypt, start_iv, in, out, len);
+        return;
+    }
 #else
     use_hw = false;
 #endif
 
     while (len >= ctx->sector_size) {
         if (ctx->mode == LUKS_MODE_XTS_PLAIN64) {
-#ifdef LUKS_X86
-            if (use_hw)
-                aesni_xts_sector(ctx, encrypt, iv, in, out);
-            else
-#endif
-                xts_sector_ct(ctx, encrypt, iv, in, out);
+            xts_sector_ct(ctx, encrypt, iv, in, out);
         } else {
             if (encrypt)
-                cbc_encrypt_sector(ctx, iv, in, out, use_hw);
+                cbc_encrypt_sector(ctx, iv, in, out, false);
             else
-                cbc_decrypt_sector(ctx, iv, in, out, use_hw);
+                cbc_decrypt_sector(ctx, iv, in, out, false);
         }
 
         in += ctx->sector_size;

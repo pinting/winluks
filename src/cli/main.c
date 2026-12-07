@@ -1,0 +1,83 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Copyright (C) 2026 Dénes Tornyi */
+
+/* winluks.exe entry point and command dispatch. */
+
+#include "cli.h"
+#include <stdio.h>
+#include <wchar.h>
+
+void cli_usage(void) {
+    fprintf(stderr,
+            "WinLUKS - open Linux LUKS1/LUKS2 containers as Windows volumes\n"
+            "\n"
+            "cli_usage:\n"
+            "  winluks list [--json]                 list disks and partitions, marking LUKS containers\n"
+            "  winluks status [--json]               show open containers\n"
+            "  winluks dump <device>                 show a container's header\n"
+            "  winluks open <device> [options]       unlock a container\n"
+            "      --letter X | --no-letter          drive letter (default: the first free one)\n"
+            "      --readonly                        read-only\n"
+            "      --allow-discards                  pass TRIM through (reveals which blocks are unused)\n"
+            "      --key-file F                      read the key from file F (\"-\": standard input)\n"
+            "      --keyfile-offset N, --keyfile-size N\n"
+            "      --key-slot N                      only try this key slot\n"
+            "      --header F                        detached LUKS header file\n"
+            "      --test-passphrase                 check the passphrase, don't open\n"
+            "      --no-lock                         don't lock the underlying device (not recommended)\n"
+            "      --json                            machine-readable JSON output\n"
+            "  winluks close <X:|UUID|N|device> [--force]   lock a container (--force: even with open files)\n"
+            "  winluks close --all [--force]\n"
+            "  winluks install [winluks.sys]         install the driver (demand start)\n"
+            "  winluks uninstall                     remove the driver\n"
+            "  winluks version [--json] | log\n"
+            "\n"
+            "<device>: diskNpM (partition M of disk N), diskN (whole disk), \\\\.\\PhysicalDriveN,\n"
+            "          UUID=<luks uuid>, PARTUUID=<GPT partition GUID> or an NT device path.\n"
+            "          Disk numbers change when disks are added or removed: UUID= and PARTUUID= don't.\n"
+            "exit codes: 0 ok, 1 cli_usage, 2 wrong passphrase, 3 unsupported, 4 busy, 5 other error\n");
+}
+
+
+int wmain(int argc, WCHAR** argv) {
+    const WCHAR* cmd;
+
+    // console output is UTF-8; names may be anything
+    SetConsoleOutputCP(CP_UTF8);
+    setvbuf(stdout, NULL, _IOFBF, 65536);
+
+    if (argc < 2) {
+        cli_usage();
+        return EXIT_USAGE;
+    }
+
+    cmd = argv[1];
+    argc -= 2;
+    argv += 2;
+
+    if (!wcscmp(cmd, L"list"))
+        return cmd_list(argc, argv);
+    if (!wcscmp(cmd, L"status"))
+        return cmd_status(argc, argv);
+    if (!wcscmp(cmd, L"dump"))
+        return cmd_dump(argc, argv);
+    if (!wcscmp(cmd, L"open"))
+        return cmd_open(argc, argv);
+    if (!wcscmp(cmd, L"close"))
+        return cmd_close(argc, argv);
+    if (!wcscmp(cmd, L"install"))
+        return cmd_install(argc, argv);
+    if (!wcscmp(cmd, L"uninstall"))
+        return cmd_uninstall();
+    if (!wcscmp(cmd, L"version"))
+        return cmd_version(argc, argv);
+    if (!wcscmp(cmd, L"log"))
+        return cmd_log();
+    if (!wcscmp(cmd, L"help") || !wcscmp(cmd, L"--help") || !wcscmp(cmd, L"-h")) {
+        cli_usage();
+        return EXIT_OK;
+    }
+
+    cli_usage();
+    return EXIT_USAGE;
+}

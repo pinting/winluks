@@ -25,12 +25,13 @@ all:
 		-days 3650 -subj "/CN=WinLUKS Test Signing" -addext basicConstraints=critical,CA:FALSE \
 		-addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=codeSigning >/dev/null 2>&1
 	mkdir -p dist
-	for f in winluks.sys winluks.exe; do
+	for f in winluks.sys winluks.exe winlukstray.exe; do
 		rm -f dist/$$f
 		osslsigncode sign -certs $(CERT).crt -key $(CERT).key -n WinLUKS -h sha256 -ph \
 			-in $(BUILD)/$$f -out dist/$$f >/dev/null
 	done
-	cd dist && sha256sum winluks.sys winluks.exe
+	cp scripts/install.bat scripts/uninstall.bat dist/
+	cd dist && sha256sum winluks.sys winluks.exe winlukstray.exe install.bat uninstall.bat
 
 clean:
 	rm -rf build dist

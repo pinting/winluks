@@ -57,7 +57,7 @@ From an elevated prompt:
 
 ```
 winluks install [winluks.sys]        install the driver (demand start)
-winluks list                         disks and partitions, marking LUKS containers
+winluks list [--json]                disks and partitions, marking LUKS containers
 winluks dump <device>                header details
 winluks open <device> [options]      unlock
     --letter X | --no-letter         drive letter (default: the first free one)
@@ -67,9 +67,11 @@ winluks open <device> [options]      unlock
     --key-slot N                     try only this key slot
     --header F                       detached LUKS header
     --test-passphrase                check the passphrase, don't open
+    --json                           machine-readable JSON output
 winluks close <X:|UUID|N|device> [--force]
 winluks close --all [--force]
-winluks status                       open volumes, ciphers, I/O counters
+winluks status [--json]              open volumes, ciphers, I/O counters
+winluks version [--json]
 winluks uninstall
 ```
 
@@ -105,8 +107,8 @@ make
 
 ## Installing
 
-Copy `winluks.exe` and `winluks.sys` from `dist/` into one folder on the Windows machine
-(for example `C:\winluks`).
+Copy the contents of `dist/` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `install.bat`,
+`uninstall.bat`) into one folder on the Windows machine (for example `C:\winluks`).
 
 1. Back up the disk you want to open. Open it with `--readonly` until you trust the driver.
 2. If BitLocker protects the system drive, suspend it first (`manage-bde -protectors -disable C:`),
@@ -122,19 +124,22 @@ Copy `winluks.exe` and `winluks.sys` from `dist/` into one folder on the Windows
 
 5. Turn off Fast Startup (Control Panel > Power Options > Choose what the power buttons do)
    or hibernation as a whole (`powercfg /h off`); `open` refuses to run while Fast Startup is on.
-6. Optionally exclude the folder from Microsoft Defender so it doesn't quarantine the
-   freshly built binaries: `Add-MpPreference -ExclusionPath C:\winluks` (PowerShell).
-7. Install the driver from an elevated prompt:
+6. Optionally exclude the install folder from Microsoft Defender so it doesn't quarantine the
+   freshly built binaries: `Add-MpPreference -ExclusionPath C:\opt\bin` (PowerShell).
+7. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
+   automatically requests Administrator privileges via UAC):
 
    ```
-   C:\winluks\winluks.exe install C:\winluks\winluks.sys
+   install.bat
    ```
 
-   This copies `winluks.sys` to `C:\Windows\System32\drivers`, registers it as a demand-start
-   kernel driver, starts it and prints the driver version and self-test result. Windows loads
-   it on later boots only when a container is opened. No reboot is needed.
+   This copies `winluks.sys`, `winluks.exe`, `winlukstray.exe`, and `uninstall-winluks.bat`
+   to `C:\opt\bin`, installs and starts the demand-start kernel driver (no reboot needed),
+   adds `C:\opt\bin` to the system `PATH` if not already present, registers `winlukstray.exe`
+   as a logon auto-start task (`WinLuksTray`) if not already present, and starts the tray icon.
 
-8. Open a container:
+8. Open a container from the system tray (`winlukstray.exe` — click the lock icon and pick a
+   drive to enter its passphrase) or from an elevated prompt:
 
    ```
    winluks list
@@ -145,9 +150,10 @@ To open ext4 file systems inside containers, also install
 [WinExt4](https://github.com/pinting/winext4): it mounts the ext4 volume WinLUKS creates
 and gives it a drive letter.
 
-To uninstall, close every volume (`winluks close --all`) and run `winluks uninstall`. Turn
-test signing off again with `bcdedit /set testsigning off` once no test-signed driver is
-installed.
+To uninstall, close every volume (`winluks close --all`) and run
+`C:\opt\bin\uninstall-winluks.bat` (or `uninstall.bat` from `dist/` — it also auto-elevates
+via UAC). Turn test signing off again with `bcdedit /set testsigning off` once no test-signed
+driver is installed.
 
 ## Licence
 

@@ -399,6 +399,46 @@ static NTSTATUS alloc_slot(wl_volume* vol, wl_slot* s) {
     return STATUS_SUCCESS;
 }
 
+static void free_fast_slot(wl_fast_slot* fs) {
+    if (fs->irp) {
+        IoFreeIrp(fs->irp);
+        fs->irp = NULL;
+    }
+    if (fs->part_mdl) {
+        IoFreeMdl(fs->part_mdl);
+        fs->part_mdl = NULL;
+    }
+    if (fs->full_mdl) {
+        IoFreeMdl(fs->full_mdl);
+        fs->full_mdl = NULL;
+    }
+    if (fs->buf) {
+        RtlSecureZeroMemory(fs->buf, WL_FAST_WRITE_CHUNK);
+        ExFreePoolWithTag(fs->buf, WL_TAG);
+        fs->buf = NULL;
+    }
+}
+
+static NTSTATUS alloc_fast_slot(wl_volume* vol, wl_fast_slot* fs) {
+    fs->vol = vol;
+    fs->orig_irp = NULL;
+    fs->buf = ExAllocatePoolWithTag(NonPagedPoolNx, WL_FAST_WRITE_CHUNK, WL_TAG);
+    if (!fs->buf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    fs->full_mdl = IoAllocateMdl(fs->buf, WL_FAST_WRITE_CHUNK, false, false, NULL);
+    fs->part_mdl = IoAllocateMdl(fs->buf, WL_FAST_WRITE_CHUNK, false, false, NULL);
+    fs->irp = IoAllocateIrp((CCHAR)(vol->lower_dev->StackSize + 2), false);
+
+    if (!fs->full_mdl || !fs->part_mdl || !fs->irp) {
+        free_fast_slot(fs);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    MmBuildMdlForNonPagedPool(fs->full_mdl);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS wl_start_workers(wl_volume* vol) {
     ULONG num = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS), i, j;
     NTSTATUS Status = STATUS_SUCCESS;
@@ -413,6 +453,10 @@ NTSTATUS wl_start_workers(wl_volume* vol) {
     KeInitializeSemaphore(&vol->queue_sem, 0, MAXLONG);
     vol->quit = 0;
     vol->num_workers = 0;
+
+    KeInitializeSpinLock(&vol->fast_lock);
+    InitializeListHead(&vol->fast_free);
+    vol->num_fast_slots = 0;
 
     for (i = 0; i < num; i++) {
         wl_worker* w = &vol->workers[i];
@@ -456,12 +500,25 @@ NTSTATUS wl_start_workers(wl_volume* vol) {
         return NT_SUCCESS(Status) ? STATUS_INSUFFICIENT_RESOURCES : Status;
     }
 
+    // Best-effort preallocation of async fast-write slots (workers handle fallback under low memory).
+    for (i = 0; i < WL_FAST_SLOTS; i++) {
+        if (!NT_SUCCESS(alloc_fast_slot(vol, &vol->fast_slots[i])))
+            break;
+        InsertTailList(&vol->fast_free, &vol->fast_slots[i].link);
+        vol->num_fast_slots++;
+    }
+
     return STATUS_SUCCESS;
 }
 
 void wl_stop_workers(wl_volume* vol) {
     ULONG i, j;
     KIRQL irql;
+
+    for (i = 0; i < vol->num_fast_slots; i++)
+        free_fast_slot(&vol->fast_slots[i]);
+    vol->num_fast_slots = 0;
+    InitializeListHead(&vol->fast_free);
 
     if (vol->num_workers == 0)
         return;
@@ -493,19 +550,137 @@ void wl_stop_workers(wl_volume* vol) {
  * ------------------------------------------------------------------------ */
 
 _Function_class_(IO_COMPLETION_ROUTINE)
-static NTSTATUS __stdcall read_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID context) {
-    wl_volume* vol = context;
-    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+static NTSTATUS __stdcall fast_write_done(PDEVICE_OBJECT DeviceObject, PIRP LowerIrp, PVOID context) {
+    wl_fast_slot* fs = context;
+    wl_volume* vol = fs->vol;
+    PIRP orig = fs->orig_irp;
+    NTSTATUS Status = LowerIrp->IoStatus.Status;
+    ULONG_PTR info = LowerIrp->IoStatus.Information;
+    ULONG len = fs->length;
+    uint64_t off = fs->offset;
+    KIRQL irql;
 
     UNUSED(DeviceObject);
 
-    if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information == IrpSp->Parameters.Read.Length) {
+    fs->orig_irp = NULL;
+    KeAcquireSpinLock(&vol->fast_lock, &irql);
+    InsertHeadList(&vol->fast_free, &fs->link);
+    KeReleaseSpinLock(&vol->fast_lock, irql);
+
+    if (NT_SUCCESS(Status) && info != len) {
+        LOG("volume %lu: short transfer: %Iu of %lu bytes at %I64x\n", vol->number, info, len, off);
+        Status = STATUS_UNEXPECTED_IO_ERROR;
+    }
+
+    if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST)
+        LOG("volume %lu: lower I/O (major %u) at %I64x+%lx failed: %08lx\n", vol->number, IRP_MJ_WRITE, off, len, Status);
+
+    finish_irp(vol, orig, Status, NT_SUCCESS(Status) ? len : 0);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static bool try_fast_write(wl_volume* vol, PIRP Irp, uint64_t offset, ULONG length) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PDEVICE_OBJECT dev = vol->lower_dev;
+    wl_fast_slot* fs = NULL;
+    KIRQL irql;
+    uint8_t* src;
+    XSTATE_SAVE xs;
+    PIRP lirp;
+    PIO_STACK_LOCATION lsp;
+
+    if (!vol->hw_aes || length > WL_FAST_WRITE_CHUNK || KeGetCurrentIrql() > DISPATCH_LEVEL)
+        return false;
+
+    KeAcquireSpinLock(&vol->fast_lock, &irql);
+    if (!IsListEmpty(&vol->fast_free))
+        fs = CONTAINING_RECORD(RemoveHeadList(&vol->fast_free), wl_fast_slot, link);
+    KeReleaseSpinLock(&vol->fast_lock, irql);
+
+    if (!fs)
+        return false;
+
+    if (dev->StackSize > fs->irp->StackCount || !(src = map_irp_buffer(Irp)) ||
+        !NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_LEGACY, &xs))) {
+        KeAcquireSpinLock(&vol->fast_lock, &irql);
+        InsertHeadList(&vol->fast_free, &fs->link);
+        KeReleaseSpinLock(&vol->fast_lock, irql);
+        return false;
+    }
+
+    luks_crypto_crypt(vol->crypto, true, (offset >> 9) + vol->iv_tweak, vol->iv32, src, fs->buf, length, true);
+    KeRestoreExtendedProcessorState(&xs);
+
+    lirp = fs->irp;
+    IoReuseIrp(lirp, STATUS_SUCCESS);
+    MmPrepareMdlForReuse(fs->part_mdl);
+    IoBuildPartialMdl(fs->full_mdl, fs->part_mdl, fs->buf, length);
+
+    lirp->Flags = IRP_NOCACHE | IRP_WRITE_OPERATION;
+    if (dev->Flags & DO_BUFFERED_IO) {
+        lirp->AssociatedIrp.SystemBuffer = fs->buf;
+        lirp->MdlAddress = NULL;
+    } else if (dev->Flags & DO_DIRECT_IO)
+        lirp->MdlAddress = fs->part_mdl;
+    else
+        lirp->UserBuffer = fs->buf;
+
+    lirp->RequestorMode = KernelMode;
+    lirp->Tail.Overlay.Thread = PsGetCurrentThread();
+
+    lsp = IoGetNextIrpStackLocation(lirp);
+    RtlZeroMemory(lsp, sizeof(IO_STACK_LOCATION));
+    lsp->MajorFunction = IRP_MJ_WRITE;
+    lsp->Flags = IrpSp->Flags & (SL_WRITE_THROUGH | SL_FT_SEQUENTIAL_WRITE | SL_OVERRIDE_VERIFY_VOLUME);
+    lsp->FileObject = vol->lower_fo;
+    lsp->Parameters.Write.Length = length;
+    lsp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)(vol->payload_offset + offset);
+
+    fs->orig_irp = Irp;
+    fs->offset = vol->payload_offset + offset;
+    fs->length = length;
+
+    IoSetCompletionRoutine(lirp, fast_write_done, fs, true, true, true);
+    IoCallDriver(dev, lirp);
+    return true;
+}
+
+_Function_class_(IO_COMPLETION_ROUTINE)
+static NTSTATUS __stdcall read_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID context) {
+    wl_volume* vol = context;
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG length = IrpSp->Parameters.Read.Length;
+
+    UNUSED(DeviceObject);
+
+    if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information == length) {
+        // Inline AES-NI decryption for small/medium reads eliminates the worker-thread hop.
+        if (vol->hw_aes && length <= WL_INLINE_READ_MAX && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+            uint8_t* buf = map_irp_buffer(Irp);
+            XSTATE_SAVE xs;
+
+            if (buf && NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_LEGACY, &xs))) {
+                uint64_t pos = (uint64_t)IrpSp->Parameters.Read.ByteOffset.QuadPart;
+                luks_crypto_crypt(vol->crypto, false, (pos >> 9) + vol->iv_tweak, vol->iv32, buf, buf, length, true);
+                KeRestoreExtendedProcessorState(&xs);
+
+                InterlockedIncrement64(&vol->reads);
+                InterlockedAdd64(&vol->bytes_read, (LONG64)length);
+
+                if (Irp->PendingReturned)
+                    IoMarkIrpPending(Irp);
+
+                ExReleaseRundownProtection(&vol->rundown);
+                return STATUS_CONTINUE_COMPLETION;
+            }
+        }
+
         queue_irp(vol, Irp, WORK_READ_DECRYPT);
         return STATUS_MORE_PROCESSING_REQUIRED;
     }
 
     if (NT_SUCCESS(Irp->IoStatus.Status)) {
-        LOG("volume %lu: short read: %Iu of %lu bytes\n", vol->number, Irp->IoStatus.Information, IrpSp->Parameters.Read.Length);
+        LOG("volume %lu: short read: %Iu of %lu bytes\n", vol->number, Irp->IoStatus.Information, length);
         Irp->IoStatus.Status = STATUS_UNEXPECTED_IO_ERROR;
     }
 
@@ -580,9 +755,10 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
 
     IoMarkIrpPending(Irp);
 
-    if (write)
-        queue_irp(vol, Irp, WORK_WRITE);
-    else if (!can_forward(vol, Irp))
+    if (write) {
+        if (!try_fast_write(vol, Irp, (uint64_t)offset, length))
+            queue_irp(vol, Irp, WORK_WRITE);
+    } else if (!can_forward(vol, Irp))
         queue_irp(vol, Irp, WORK_READ_FALLBACK);
     else {
         IoCopyCurrentIrpStackLocationToNext(Irp);
@@ -1059,8 +1235,10 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
 
             RtlZeroMemory(h, sizeof(STORAGE_HOTPLUG_INFO));
             h->Size = sizeof(STORAGE_HOTPLUG_INFO);
-            // a hot-pluggable device never gets a paging file
+            // a hot-pluggable device never gets a paging file; fixed disks keep write caching enabled
+            h->MediaRemovable = vol->removable;
             h->DeviceHotplug = true;
+            h->WriteCacheEnableOverride = !vol->removable;
             return wl_complete(Irp, STATUS_SUCCESS, sizeof(STORAGE_HOTPLUG_INFO));
         }
 
