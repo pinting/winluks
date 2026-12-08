@@ -16,6 +16,11 @@
 #define WORK_WRITE          ((PVOID)2)
 #define WORK_READ_FALLBACK  ((PVOID)3)
 #define WORK_FLUSH_FALLBACK ((PVOID)4)
+#define WORK_FAST_WRITE     ((PVOID)5)  // try_fast_write from a worker (do_write if it can't)
+#define WORK_FORWARD_READ   ((PVOID)6)  // forward_read from a worker
+
+static bool try_fast_write(wl_volume* vol, PIRP Irp, uint64_t offset, ULONG length);
+static void forward_read(wl_volume* vol, PIRP Irp);
 
 #define VOL_VENDOR          "WinLUKS"
 #define VOL_PRODUCT         "LUKS volume"
@@ -334,11 +339,18 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
             Status = STATUS_SUCCESS;
             info = length;
         }
-    } else if (work == WORK_WRITE) {
+    } else if (work == WORK_FAST_WRITE && vol->state != WINLUKS_STATE_DEAD &&
+               try_fast_write(vol, Irp, (uint64_t)IrpSp->Parameters.Write.ByteOffset.QuadPart,
+                              IrpSp->Parameters.Write.Length)) {
+        return;     // fast_write_done finishes it
+    } else if (work == WORK_FORWARD_READ && vol->state != WINLUKS_STATE_DEAD) {
+        forward_read(vol, Irp);
+        return;     // read_done finishes it
+    } else if (work == WORK_WRITE || work == WORK_FAST_WRITE) {
         Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_write(vol, w, Irp);
         if (NT_SUCCESS(Status))
             info = IrpSp->Parameters.Write.Length;
-    } else if (work == WORK_READ_FALLBACK) {
+    } else if (work == WORK_READ_FALLBACK || work == WORK_FORWARD_READ) {
         Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_read_fallback(vol, w, Irp);
         if (NT_SUCCESS(Status))
             info = IrpSp->Parameters.Read.Length;
@@ -599,6 +611,7 @@ static NTSTATUS __stdcall fast_write_done(PDEVICE_OBJECT DeviceObject, PIRP Lowe
 
     UNUSED(DeviceObject);
 
+    InterlockedDecrement(&vol->inflight);
     fs->orig_irp = NULL;
     KeAcquireSpinLock(&vol->fast_lock, &irql);
     InsertHeadList(&vol->fast_free, &fs->link);
@@ -679,6 +692,7 @@ static bool try_fast_write(wl_volume* vol, PIRP Irp, uint64_t offset, ULONG leng
     fs->length = length;
 
     IoSetCompletionRoutine(lirp, fast_write_done, fs, true, true, true);
+    InterlockedIncrement(&vol->inflight);
     IoCallDriver(dev, lirp);
     return true;
 }
@@ -691,6 +705,7 @@ static NTSTATUS __stdcall read_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
 
     UNUSED(DeviceObject);
 
+    InterlockedDecrement(&vol->inflight);
     if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information == length) {
         // Inline AES-NI decryption for small/medium reads eliminates the worker-thread hop.
         if (vol->hw_aes && length <= WL_INLINE_READ_MAX && KeGetCurrentIrql() <= DISPATCH_LEVEL &&
@@ -758,12 +773,26 @@ static bool can_forward(wl_volume* vol, PIRP Irp) {
     return Irp->CurrentLocation > vol->lower_dev->StackSize;
 }
 
+// sends a read (pending, checked, with a spare stack location) down; read_done decrypts it
+static void forward_read(wl_volume* vol, PIRP Irp) {
+    PIO_STACK_LOCATION next;
+    LONGLONG offset = IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.ByteOffset.QuadPart;
+
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    next = IoGetNextIrpStackLocation(Irp);
+    next->Parameters.Read.ByteOffset.QuadPart = offset + (LONGLONG)vol->payload_offset;
+    next->FileObject = vol->lower_fo;
+
+    IoSetCompletionRoutine(Irp, read_done, vol, true, true, true);
+    InterlockedIncrement(&vol->inflight);
+    IoCallDriver(vol->lower_dev, Irp);
+}
+
 static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    bool write = IrpSp->MajorFunction == IRP_MJ_WRITE;
+    bool write = IrpSp->MajorFunction == IRP_MJ_WRITE, busy;
     LONGLONG offset = write ? IrpSp->Parameters.Write.ByteOffset.QuadPart : IrpSp->Parameters.Read.ByteOffset.QuadPart;
     ULONG length = write ? IrpSp->Parameters.Write.Length : IrpSp->Parameters.Read.Length;
-    PIO_STACK_LOCATION next;
 
     if (vol->state == WINLUKS_STATE_DEAD) {
         log_dead(vol, write ? "write" : "read", (ULONG)(offset >> 9));
@@ -794,20 +823,22 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
 
     IoMarkIrpPending(Irp);
 
+    /* With I/O already in flight (a queue of requests), small writes and reads go down from
+     * the workers: sending a request to the disk (and taking its completion interrupt) costs
+     * the CPU that sends it, and one thread queueing many requests would otherwise pay it all
+     * on one CPU. A lone request goes down at once, without the hop. */
+    busy = vol->num_workers > 1 && vol->inflight > 0;
     if (write) {
-        if (!try_fast_write(vol, Irp, (uint64_t)offset, length))
+        if (busy && length <= WL_FAST_WRITE_CHUNK)
+            queue_irp(vol, Irp, WORK_FAST_WRITE);
+        else if (!try_fast_write(vol, Irp, (uint64_t)offset, length))
             queue_irp(vol, Irp, WORK_WRITE);
     } else if (!can_forward(vol, Irp))
         queue_irp(vol, Irp, WORK_READ_FALLBACK);
-    else {
-        IoCopyCurrentIrpStackLocationToNext(Irp);
-        next = IoGetNextIrpStackLocation(Irp);
-        next->Parameters.Read.ByteOffset.QuadPart = offset + (LONGLONG)vol->payload_offset;
-        next->FileObject = vol->lower_fo;
-
-        IoSetCompletionRoutine(Irp, read_done, vol, true, true, true);
-        IoCallDriver(vol->lower_dev, Irp);
-    }
+    else if (busy)
+        queue_irp(vol, Irp, WORK_FORWARD_READ);
+    else
+        forward_read(vol, Irp);
 
     return STATUS_PENDING;
 }

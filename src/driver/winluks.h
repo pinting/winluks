@@ -179,6 +179,7 @@ struct _wl_volume {
 
     // inline async write fast-path slots (<= WL_FAST_WRITE_CHUNK)
     KSPIN_LOCK fast_lock;
+    volatile LONG inflight;     // reads and fast writes sent down and not back yet
     LIST_ENTRY fast_free;
     ULONG num_fast_slots;
     wl_fast_slot fast_slots[WL_FAST_SLOTS];
