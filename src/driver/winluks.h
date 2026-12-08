@@ -172,6 +172,7 @@ struct _wl_volume {
     // workers
     KSPIN_LOCK queue_lock;
     LIST_ENTRY queue;
+    LIST_ENTRY quick;           // quick work (WORK_FAST_WRITE, WORK_FORWARD_READ): taken first
     KSEMAPHORE queue_sem;
     volatile LONG quit;
     ULONG num_workers;

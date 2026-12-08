@@ -115,8 +115,12 @@ static void queue_irp(wl_volume* vol, PIRP Irp, PVOID work) {
 
     Irp->Tail.Overlay.DriverContext[0] = work;
 
+    /* Sending a small request down takes microseconds: it doesn't wait behind requests that
+     * keep a worker busy for the whole of a large transfer (the file system may be waiting
+     * for it, holding up those large requests in turn) */
     KeAcquireSpinLock(&vol->queue_lock, &irql);
-    InsertTailList(&vol->queue, &Irp->Tail.Overlay.ListEntry);
+    InsertTailList(work == WORK_FAST_WRITE || work == WORK_FORWARD_READ ? &vol->quick : &vol->queue,
+                   &Irp->Tail.Overlay.ListEntry);
     KeReleaseSpinLock(&vol->queue_lock, irql);
 
     KeReleaseSemaphore(&vol->queue_sem, IO_NO_INCREMENT, 1, false);
@@ -380,7 +384,7 @@ static void __stdcall worker_thread(void* context) {
 
         KeAcquireSpinLock(&vol->queue_lock, &irql);
 
-        if (IsListEmpty(&vol->queue)) {
+        if (IsListEmpty(&vol->quick) && IsListEmpty(&vol->queue)) {
             bool quit = vol->quit != 0;
 
             KeReleaseSpinLock(&vol->queue_lock, irql);
@@ -391,7 +395,7 @@ static void __stdcall worker_thread(void* context) {
             continue;
         }
 
-        le = RemoveHeadList(&vol->queue);
+        le = RemoveHeadList(IsListEmpty(&vol->quick) ? &vol->queue : &vol->quick);
 
         KeReleaseSpinLock(&vol->queue_lock, irql);
 
@@ -499,6 +503,7 @@ NTSTATUS wl_start_workers(wl_volume* vol) {
 
     KeInitializeSpinLock(&vol->queue_lock);
     InitializeListHead(&vol->queue);
+    InitializeListHead(&vol->quick);
     KeInitializeSemaphore(&vol->queue_sem, 0, MAXLONG);
     vol->quit = 0;
     vol->num_workers = 0;
