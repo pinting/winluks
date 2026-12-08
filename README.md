@@ -90,9 +90,16 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * The volume key stays in kernel memory while a container is open, so a crash dump taken
   during that time can contain it.
 * When hibernation is enabled, `open` refuses to run while fast startup is on and every
-  volume is closed before Windows sleeps, hibernates or shuts down.
+  volume is closed before Windows sleeps, hibernates or shuts down. Closing wipes the key
+  and every copy the driver can reach: the cipher runs at `DISPATCH_LEVEL` in short chunks
+  so Windows never saves its XMM registers (which hold round keys) anywhere but the current
+  stack, and that stack is zeroed afterwards. Test F12 searches the guest's RAM for the
+  key after hibernation and after a hybrid shutdown.
 * WinLUKS volumes do not support shadow copies or paging, hibernation and crash dump
   files.
+* Once an ext4 volume (WinExt4) was mounted on a WinLUKS volume, the driver can't be
+  unloaded until Windows restarts (see the WinExt4 README): updating `winluks.sys` then
+  needs a restart.
 * Disk Management shows a whole-disk container as an uninitialized disk; initializing it
   overwrites the LUKS header.
 * The driver is test-signed, so Windows must run with `bcdedit /set testsigning on`.

@@ -1162,9 +1162,19 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
         goto end;
     }
 
-    if (luks_crypto_init(vol->crypto, LUKS_CIPHER_AES, req->mode, req->sector_size, req->key, req->key_len) != LUKS_CRYPTO_OK) {
-        Status = STATUS_INVALID_PARAMETER;
-        goto end;
+    {
+        // the key schedule at DISPATCH_LEVEL too, for the reason wl_crypt_iv gives
+        KIRQL irql;
+        int r;
+
+        KeRaiseIrql(DISPATCH_LEVEL, &irql);
+        r = luks_crypto_init(vol->crypto, LUKS_CIPHER_AES, req->mode, req->sector_size, req->key, req->key_len);
+        KeLowerIrql(irql);
+
+        if (r != LUKS_CRYPTO_OK) {
+            Status = STATUS_INVALID_PARAMETER;
+            goto end;
+        }
     }
 
     vol->key_bits = vol->crypto->key_bits;
@@ -1180,7 +1190,7 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
             wl_crypt(vol, true, 1234 << 9, t, t + 8192, 4096);
 
             // wl_crypt adds iv_tweak; compare against the software result with the same IV
-            luks_crypto_crypt(vol->crypto, true, 1234 + vol->iv_tweak, vol->iv32, t, t + 4096, 4096, false);
+            wl_crypt_iv(vol, true, 1234 + vol->iv_tweak, t, t + 4096, 4096, false);
 
             if (RtlCompareMemory(t + 4096, t + 8192, 4096) != 4096) {
                 LOG("volume %lu: AES-NI result differs from software: using software\n", vol->number);

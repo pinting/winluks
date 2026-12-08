@@ -30,6 +30,9 @@
 #define WL_SLOTS                2           // write pipelining depth per worker
 #define WL_CHUNK                (512 * 1024)
 #define WL_INLINE_READ_MAX      (64 * 1024)
+/* crypto on a borrowed stack (inline read decryption, fast writes) needs this much of it
+ * left: the cipher and the burn of its leftovers after it (LUKS_BURN_STACK_BYTES) */
+#define WL_BORROWED_STACK_MIN   (10 * 1024)
 #define WL_FAST_WRITE_CHUNK     (64 * 1024)
 #define WL_FAST_SLOTS           32
 #define WL_LOG_SIZE             (64 * 1024)
@@ -241,3 +244,4 @@ NTSTATUS wl_start_workers(wl_volume* vol);
 void wl_stop_workers(wl_volume* vol);
 NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp);
 void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t* in, uint8_t* out, ULONG len);
+void wl_crypt_iv(wl_volume* vol, bool encrypt, uint64_t iv, const uint8_t* in, uint8_t* out, ULONG len, bool hw);
