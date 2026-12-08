@@ -34,6 +34,11 @@ int cmd_install(int argc, WCHAR** argv) {
     }
 
     err = wl_service_install(full);
+    if (err == ERROR_SUCCESS_REBOOT_REQUIRED) {
+        printf("driver installed; the old one is still loaded (open containers, or a closed volume something still "
+               "references): restart Windows to load the new one\n");
+        return EXIT_OK;
+    }
     if (err) {
         cli_print_error("installing the driver failed", err);
         return EXIT_ERROR;

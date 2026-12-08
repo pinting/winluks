@@ -242,18 +242,115 @@ DWORD wl_service_start(void) {
     return err;
 }
 
+/* Writes out modified pages and drops the standby list. Pages that the memory manager still
+ * caches for files of a closed (dismounted) volume keep those files' objects, and with them
+ * the volume's device object, alive; the driver can't unload until they're gone. Only done
+ * when the driver is being stopped and the stop is pending. */
+static void release_cached_pages(void) {
+    typedef LONG (NTAPI *nt_set_system_information)(ULONG, PVOID, ULONG);
+    nt_set_system_information fn;
+    ULONG cmd;
+
+    fn = (nt_set_system_information)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetSystemInformation");
+    if (!fn || wl_enable_privilege(L"SeProfileSingleProcessPrivilege") != ERROR_SUCCESS)
+        return;
+
+    cmd = 3;    // MemoryFlushModifiedList
+    fn(80, &cmd, sizeof(cmd));   // SystemMemoryListInformation
+    cmd = 4;    // MemoryPurgeStandbyList
+    fn(80, &cmd, sizeof(cmd));
+}
+
+static bool same_file_contents(const WCHAR* a, const WCHAR* b) {
+    HANDLE ha = CreateFileW(a, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE hb = CreateFileW(b, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    static char ba[65536], bb[65536];
+    bool same = ha != INVALID_HANDLE_VALUE && hb != INVALID_HANDLE_VALUE;
+
+    while (same) {
+        DWORD na = 0, nb = 0;
+        if (!ReadFile(ha, ba, sizeof(ba), &na, NULL) || !ReadFile(hb, bb, sizeof(bb), &nb, NULL) || na != nb ||
+            memcmp(ba, bb, na))
+            same = false;
+        else if (na == 0)
+            break;
+    }
+    if (ha != INVALID_HANDLE_VALUE)
+        CloseHandle(ha);
+    if (hb != INVALID_HANDLE_VALUE)
+        CloseHandle(hb);
+    return same;
+}
+
+/* Stops a running WinLUKS so that its image can be replaced: true if it is stopped (or
+ * wasn't running). It refuses while volumes are open, and a closed volume that something
+ * still references keeps the image loaded (stop pending) until the next restart. */
+static bool stop_running_driver(void) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc = NULL;
+    SERVICE_STATUS ss;
+    bool stopped = true;
+
+    if (scm)
+        svc = OpenServiceW(scm, WINLUKS_SERVICE_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (svc && QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED) {
+        if (!ControlService(svc, SERVICE_CONTROL_STOP, &ss) && GetLastError() != ERROR_SERVICE_NOT_ACTIVE)
+            stopped = false;
+        else {
+            stopped = false;
+            for (int i = 0; i < 150; i++) {
+                if (!QueryServiceStatus(svc, &ss) || ss.dwCurrentState == SERVICE_STOPPED) {
+                    stopped = true;
+                    break;
+                }
+                if (i == 50)
+                    release_cached_pages();
+                Sleep(100);
+            }
+        }
+    }
+    if (svc)
+        CloseServiceHandle(svc);
+    if (scm)
+        CloseServiceHandle(scm);
+    return stopped;
+}
+
+/* Copies the driver into System32\drivers and registers the service. A different driver that
+ * is still loaded is stopped first; if its image can't go (volumes open, or a closed volume
+ * still referenced), it is renamed (a loaded image can be renamed, not overwritten) and
+ * deleted at the next restart, and the new one is put in its place: then the result is
+ * ERROR_SUCCESS_REBOOT_REQUIRED, the new driver loading at the next restart. */
 DWORD wl_service_install(const WCHAR* sys_path) {
-    WCHAR dest[MAX_PATH];
+    WCHAR dest[MAX_PATH], old[MAX_PATH + 64];
     SC_HANDLE scm, svc;
     DWORD err = ERROR_SUCCESS;
+    bool reboot = false;
 
     if (!GetSystemDirectoryW(dest, MAX_PATH - 32))
         return GetLastError();
 
     wcscat(dest, L"\\drivers\\winluks.sys");
 
-    if (_wcsicmp(dest, sys_path) && !CopyFileW(sys_path, dest, FALSE))
-        return GetLastError();
+    if (_wcsicmp(dest, sys_path) && !same_file_contents(sys_path, dest)) {
+        if (GetFileAttributesW(dest) != INVALID_FILE_ATTRIBUTES)
+            stop_running_driver();
+        if (!CopyFileW(sys_path, dest, FALSE)) {
+            err = GetLastError();
+            if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED && err != ERROR_USER_MAPPED_FILE)
+                return err;
+            swprintf(old, sizeof(old) / sizeof(old[0]), L"%ls.old-%08lx", dest, GetTickCount());
+            if (!MoveFileExW(dest, old, MOVEFILE_REPLACE_EXISTING))
+                return err;
+            MoveFileExW(old, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+            if (!CopyFileW(sys_path, dest, FALSE)) {
+                err = GetLastError();
+                MoveFileExW(old, dest, 0);  /* put the old one back */
+                return err;
+            }
+            err = ERROR_SUCCESS;
+            reboot = true;
+        }
+    }
 
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
     if (!scm)
@@ -281,26 +378,7 @@ DWORD wl_service_install(const WCHAR* sys_path) {
         CloseServiceHandle(svc);
     CloseServiceHandle(scm);
 
-    return err;
-}
-
-/* Writes out modified pages and drops the standby list. Pages that the memory manager still
- * caches for files of a closed (dismounted) volume keep those files' objects, and with them
- * the volume's device object, alive; the driver can't unload until they're gone. Only done
- * when the driver is being stopped and the stop is pending. */
-static void release_cached_pages(void) {
-    typedef LONG (NTAPI *nt_set_system_information)(ULONG, PVOID, ULONG);
-    nt_set_system_information fn;
-    ULONG cmd;
-
-    fn = (nt_set_system_information)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetSystemInformation");
-    if (!fn || wl_enable_privilege(L"SeProfileSingleProcessPrivilege") != ERROR_SUCCESS)
-        return;
-
-    cmd = 3;    // MemoryFlushModifiedList
-    fn(80, &cmd, sizeof(cmd));   // SystemMemoryListInformation
-    cmd = 4;    // MemoryPurgeStandbyList
-    fn(80, &cmd, sizeof(cmd));
+    return err == ERROR_SUCCESS && reboot ? ERROR_SUCCESS_REBOOT_REQUIRED : err;
 }
 
 DWORD wl_service_uninstall(void) {
