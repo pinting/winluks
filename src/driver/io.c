@@ -250,22 +250,17 @@ static NTSTATUS slot_wait(wl_volume* vol, wl_slot* s, UCHAR major) {
     return Status;
 }
 
-static NTSTATUS do_write(wl_volume* vol, wl_worker* w, PIRP Irp) {
+// encrypts bytes pos..end of a write IRP (src: its mapped buffer) and sends them down
+static NTSTATUS write_range(wl_volume* vol, wl_worker* w, PIRP Irp, const uint8_t* src, ULONG pos, ULONG end) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     uint64_t offset = (uint64_t)IrpSp->Parameters.Write.ByteOffset.QuadPart;
-    ULONG length = IrpSp->Parameters.Write.Length, pos = 0;
     UCHAR sl_flags = IrpSp->Flags & (SL_WRITE_THROUGH | SL_FT_SEQUENTIAL_WRITE | SL_OVERRIDE_VERIFY_VOLUME);
     NTSTATUS Status = STATUS_SUCCESS, s2;
     unsigned int next = 0;
-    uint8_t* src;
 
-    src = map_irp_buffer(Irp);
-    if (!src)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    while (pos < length) {
+    while (pos < end) {
         wl_slot* s = &w->slot[next];
-        ULONG clen = length - pos > WL_CHUNK ? WL_CHUNK : length - pos;
+        ULONG clen = end - pos > WL_CHUNK ? WL_CHUNK : end - pos;
 
         next = (next + 1) % WL_SLOTS;
 
@@ -293,6 +288,64 @@ static NTSTATUS do_write(wl_volume* vol, wl_worker* w, PIRP Irp) {
     }
 
     return Status;
+}
+
+static NTSTATUS do_write(wl_volume* vol, wl_worker* w, PIRP Irp) {
+    uint8_t* src = map_irp_buffer(Irp);
+
+    if (!src)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    return write_range(vol, w, Irp, src, 0, IoGetCurrentIrpStackLocation(Irp)->Parameters.Write.Length);
+}
+
+static void process_piece(wl_volume* vol, wl_worker* w, wl_piece* p) {
+    wl_split* sp = p->split;
+    PIRP Irp = sp->irp;
+    NTSTATUS Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp)
+                                                        : write_range(vol, w, Irp, sp->src, p->pos, p->end);
+
+    if (!NT_SUCCESS(Status))
+        InterlockedCompareExchange(&sp->status, Status, STATUS_SUCCESS);
+    if (InterlockedDecrement(&sp->left) == 0) {
+        Status = sp->status;
+        ExFreePoolWithTag(sp, WL_TAG);
+        finish_irp(vol, Irp, Status, NT_SUCCESS(Status) ? IoGetCurrentIrpStackLocation(Irp)->Parameters.Write.Length : 0);
+    }
+}
+
+/* A write larger than a chunk is shared out between the workers, a chunk each, so that it
+ * is encrypted on several CPUs at once: NTFS sends the writes that extend a file one at a
+ * time (as the Cache Manager its writes of up to 4 MiB), and the caller waited for one CPU
+ * to encrypt the whole of each (sequential unbuffered NTFS writes: 2.4 -> 2.9 GB/s). */
+static bool split_write(wl_volume* vol, PIRP Irp, ULONG length) {
+    ULONG n = (length + WL_CHUNK - 1) / WL_CHUNK;
+    wl_split* sp;
+    wl_piece* p;
+    uint8_t* src;
+    KIRQL irql;
+
+    if (vol->num_workers < 2 || n < 2 || n > 1024 || !(src = map_irp_buffer(Irp)))
+        return false;
+    sp = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*sp) + n * sizeof(*p), WL_TAG);
+    if (!sp)
+        return false;
+    sp->irp = Irp;
+    sp->src = src;
+    sp->left = (LONG)n;
+    sp->status = STATUS_SUCCESS;
+    p = (wl_piece*)(sp + 1);
+
+    KeAcquireSpinLock(&vol->queue_lock, &irql);
+    for (ULONG i = 0; i < n; i++) {
+        p[i].split = sp;
+        p[i].pos = i * WL_CHUNK;
+        p[i].end = i + 1 < n ? (i + 1) * WL_CHUNK : length;
+        InsertTailList(&vol->pieces, &p[i].link);
+    }
+    KeReleaseSpinLock(&vol->queue_lock, irql);
+
+    KeReleaseSemaphore(&vol->queue_sem, IO_NO_INCREMENT, (LONG)n, false);
+    return true;
 }
 
 // Used if the caller's IRP doesn't have a spare stack location for the lower device.
@@ -384,7 +437,7 @@ static void __stdcall worker_thread(void* context) {
 
         KeAcquireSpinLock(&vol->queue_lock, &irql);
 
-        if (IsListEmpty(&vol->quick) && IsListEmpty(&vol->queue)) {
+        if (IsListEmpty(&vol->quick) && IsListEmpty(&vol->pieces) && IsListEmpty(&vol->queue)) {
             bool quit = vol->quit != 0;
 
             KeReleaseSpinLock(&vol->queue_lock, irql);
@@ -395,7 +448,15 @@ static void __stdcall worker_thread(void* context) {
             continue;
         }
 
-        le = RemoveHeadList(IsListEmpty(&vol->quick) ? &vol->queue : &vol->quick);
+        if (!IsListEmpty(&vol->quick))
+            le = RemoveHeadList(&vol->quick);
+        else if (!IsListEmpty(&vol->pieces)) {
+            le = RemoveHeadList(&vol->pieces);
+            KeReleaseSpinLock(&vol->queue_lock, irql);
+            process_piece(vol, w, CONTAINING_RECORD(le, wl_piece, link));
+            continue;
+        } else
+            le = RemoveHeadList(&vol->queue);
 
         KeReleaseSpinLock(&vol->queue_lock, irql);
 
@@ -504,6 +565,7 @@ NTSTATUS wl_start_workers(wl_volume* vol) {
     KeInitializeSpinLock(&vol->queue_lock);
     InitializeListHead(&vol->queue);
     InitializeListHead(&vol->quick);
+    InitializeListHead(&vol->pieces);
     KeInitializeSemaphore(&vol->queue_sem, 0, MAXLONG);
     vol->quit = 0;
     vol->num_workers = 0;
@@ -836,6 +898,8 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
     if (write) {
         if (busy && length <= WL_FAST_WRITE_CHUNK)
             queue_irp(vol, Irp, WORK_FAST_WRITE);
+        else if (length > WL_CHUNK && split_write(vol, Irp, length))
+            ;
         else if (!try_fast_write(vol, Irp, (uint64_t)offset, length))
             queue_irp(vol, Irp, WORK_WRITE);
     } else if (!can_forward(vol, Irp))

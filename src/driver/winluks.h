@@ -108,6 +108,20 @@ typedef struct _wl_fast_slot {
     ULONG length;
 } wl_fast_slot;
 
+// a large write shared out between the workers in WL_CHUNK pieces (io.c)
+typedef struct _wl_split {
+    PIRP irp;
+    uint8_t* src;               // the caller's buffer, mapped once
+    volatile LONG left;         // pieces not done yet: the last one completes the IRP
+    volatile LONG status;       // the first failure
+} wl_split;
+
+typedef struct _wl_piece {
+    LIST_ENTRY link;            // in wl_volume.pieces
+    wl_split* split;
+    ULONG pos, end;             // bytes of the IRP
+} wl_piece;
+
 struct _wl_worker {
     wl_volume* vol;
     PKTHREAD thread;
@@ -173,6 +187,7 @@ struct _wl_volume {
     KSPIN_LOCK queue_lock;
     LIST_ENTRY queue;
     LIST_ENTRY quick;           // quick work (WORK_FAST_WRITE, WORK_FORWARD_READ): taken first
+    LIST_ENTRY pieces;          // pieces of split writes (wl_piece): taken next
     KSEMAPHORE queue_sem;
     volatile LONG quit;
     ULONG num_workers;
