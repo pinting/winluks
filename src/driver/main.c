@@ -238,6 +238,59 @@ static NTSTATUS __stdcall wl_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return wl_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
+/* Volume device names (\Device\WinLuksVolumeN) must not repeat within a boot, also across
+ * an unload and a new load of the driver (an update): the mount manager has no removal
+ * request for a volume that isn't a PnP device, so it keeps knowing a closed volume's name,
+ * and takes a new volume arriving under that name for the old one. That volume then gets no
+ * volume GUID name (\??\Volume{...}), and whatever needs one fails ("fsutil volume
+ * dismount": "requires a local volume"). The last number given out is kept in a volatile
+ * key under the service key, which Windows drops at the next restart. */
+#define WL_STATE_VALUE L"LastVolumeNumber"
+
+static void boot_state_open(PUNICODE_STRING RegistryPath) {
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING sub, value;
+    HANDLE svc;
+    NTSTATUS Status;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    KEY_VALUE_PARTIAL_INFORMATION* kv = (KEY_VALUE_PARTIAL_INFORMATION*)buf;
+    ULONG len;
+
+    InitializeObjectAttributes(&oa, RegistryPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwOpenKey(&svc, KEY_CREATE_SUB_KEY, &oa);
+    if (!NT_SUCCESS(Status)) {
+        LOG("opening the service key: %08lx\n", Status);
+        return;
+    }
+    RtlInitUnicodeString(&sub, L"BootState");
+    InitializeObjectAttributes(&oa, &sub, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, svc, NULL);
+    Status = ZwCreateKey(&wl.state_key, KEY_QUERY_VALUE | KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL);
+    ZwClose(svc);
+    if (!NT_SUCCESS(Status)) {
+        LOG("creating the volatile state key: %08lx\n", Status);
+        wl.state_key = NULL;
+        return;
+    }
+    RtlInitUnicodeString(&value, WL_STATE_VALUE);
+    Status = ZwQueryValueKey(wl.state_key, &value, KeyValuePartialInformation, kv, sizeof(buf), &len);
+    if (NT_SUCCESS(Status) && kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG)) {
+        wl.next_number = (LONG)*(ULONG*)kv->Data;
+        LOG("volume numbers continue after %lu\n", (ULONG)wl.next_number);
+    }
+}
+
+static void boot_state_close(void) {
+    UNICODE_STRING value;
+    ULONG n = (ULONG)wl.next_number;
+
+    if (!wl.state_key)
+        return;
+    RtlInitUnicodeString(&value, WL_STATE_VALUE);
+    ZwSetValueKey(wl.state_key, &value, 0, REG_DWORD, &n, sizeof(n));
+    ZwClose(wl.state_key);
+    wl.state_key = NULL;
+}
+
 _Function_class_(DRIVER_UNLOAD)
 static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
     UNUSED(DriverObject);
@@ -259,6 +312,8 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
     IoDeleteDevice(wl.ctldev);
 
     ExDeleteResourceLite(&wl.lock);
+
+    boot_state_close();
 
     if (log_buf) {
         ExFreePoolWithTag(log_buf, WL_TAG);
@@ -338,8 +393,6 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
     wl_control_ext* ext;
     ULONG i;
 
-    UNUSED(RegistryPath);
-
     RtlZeroMemory(&wl, sizeof(wl));
     wl.drvobj = DriverObject;
     wl.unload = wl_unload;
@@ -358,6 +411,7 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
     }
 
     LOG("WinLUKS %u.%u.%u loading\n", WINLUKS_VERSION_MAJOR, WINLUKS_VERSION_MINOR, WINLUKS_VERSION_PATCH);
+    boot_state_open(RegistryPath);
 
     wl.selftest = WL_SELFTEST_NOT_RUN;
     ExInitializeFastMutex(&wl.selftest_lock);
@@ -413,6 +467,7 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
 
 fail:
     ExDeleteResourceLite(&wl.lock);
+    boot_state_close();
     if (log_buf)
         ExFreePoolWithTag(log_buf, WL_TAG);
     log_buf = NULL;

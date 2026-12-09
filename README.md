@@ -97,11 +97,9 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
   key after hibernation and after a hybrid shutdown.
 * WinLUKS volumes do not support shadow copies or paging, hibernation and crash dump
   files.
-* Once an ext4 volume (WinExt4) was mounted on a WinLUKS volume, the driver can't be
-  unloaded until Windows restarts (see the WinExt4 README). Opening and closing containers
-  is unaffected; only an update of `winluks.sys` waits: `winluks install` (and
-  `install.bat`) stops the old driver when it can, and otherwise (containers open, or this
-  case) puts the new one in place for the next restart and says so.
+* `winluks.sys` can't be replaced while containers are open: `winluks install` (and
+  `install.bat`) stops the old driver when it can, and otherwise puts the new one in place
+  for the next restart and says so.
 * Disk Management shows a whole-disk container as an uninitialized disk; initializing it
   overwrites the LUKS header.
 * The driver is test-signed, so Windows must run with `bcdedit /set testsigning on`.

@@ -214,7 +214,8 @@ typedef struct {
     ERESOURCE lock;             // protects volumes / num_volumes
     LIST_ENTRY volumes;
     ULONG num_volumes;
-    volatile LONG next_number;
+    volatile LONG next_number;  // last volume number given out this boot (see boot_state in main.c)
+    HANDLE state_key;           // volatile registry key keeping next_number across driver loads
     EX_RUNDOWN_REF ctl_rundown; // held by control IOCTLs in progress
     bool hw_aes;
     LONG selftest;              // WL_SELFTEST_*; written under selftest_lock
