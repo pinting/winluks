@@ -24,36 +24,63 @@
 #include <wmmintrin.h>
 #include <emmintrin.h>
 #define LUKS_AESNI_FN
+#define LUKS_VAES_FN
 #else
 #include <cpuid.h>
 #include <wmmintrin.h>
 #include <emmintrin.h>
+#include <immintrin.h>
 #define LUKS_AESNI_FN __attribute__((target("aes,sse2")))
+#define LUKS_VAES_FN __attribute__((target("aes,sse2,avx,avx2,vaes")))
 #endif
 #endif
 
 void calc_sha256(uint8_t* hash, const void* input, size_t len);
 
 static bool have_aesni = false;
+static bool have_vaes = false;
 
+#if defined(LUKS_X86) && !defined(_MSC_VER)
+__attribute__((target("xsave")))
+#endif
 void luks_crypto_detect_cpu(void) {
 #ifdef LUKS_X86
+    bool osxsave = false, avx2 = false, vaes = false;
 #ifdef _MSC_VER
     int info[4];
 
     __cpuid(info, 1);
     have_aesni = (info[2] & (1 << 25)) && (info[3] & (1 << 26));
+    osxsave = (info[2] & (1 << 27)) && (info[2] & (1 << 28));      // OSXSAVE, AVX
+    __cpuid(info, 0);
+    if (info[0] >= 7) {
+        __cpuidex(info, 7, 0);
+        avx2 = (info[1] & (1 << 5)) != 0;
+        vaes = (info[2] & (1 << 9)) != 0;
+    }
 #else
     unsigned int a, b, c, d;
 
-    if (__get_cpuid(1, &a, &b, &c, &d))
+    if (__get_cpuid(1, &a, &b, &c, &d)) {
         have_aesni = (c & (1u << 25)) && (d & (1u << 26));
+        osxsave = (c & (1u << 27)) && (c & (1u << 28));
+    }
+    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+        avx2 = (b & (1u << 5)) != 0;
+        vaes = (c & (1u << 9)) != 0;
+    }
 #endif
+    // 256-bit AES rounds (VAES), if the OS saves the YMM registers (XCR0: SSE and AVX state)
+    have_vaes = have_aesni && osxsave && avx2 && vaes && (_xgetbv(0) & 6) == 6;
 #endif
 }
 
 bool luks_crypto_have_hw(void) {
     return have_aesni;
+}
+
+bool luks_crypto_have_wide(void) {
+    return have_vaes;
 }
 
 void luks_secure_zero(void* p, size_t len) {
@@ -842,6 +869,110 @@ static void aesni_xts_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t
     luks_clear_xmm();
 }
 
+#ifdef LUKS_X86
+LUKS_VAES_FN
+static __inline __m256i vaes_xts_mul2(__m256i t, __m256i mask) {
+    __m256i carry = _mm256_srai_epi32(t, 31);
+
+    carry = _mm256_shuffle_epi32(carry, 0x93);
+    carry = _mm256_and_si256(carry, mask);
+
+    return _mm256_xor_si256(_mm256_slli_epi32(t, 1), carry);
+}
+
+/* The tweaks times x^16 (the 16 blocks later), each 128-bit lane on its own: shifted left
+ * by 16 bits, the 16 bits shifted out of the top folded back in times 0x87 (x^7+x^2+x+1:
+ * three shifts, no carry-less multiply) and those out of the low half carried up. */
+LUKS_VAES_FN
+static __inline __m256i vaes_xts_mul16(__m256i t) {
+    __m256i c = _mm256_shuffle_epi32(_mm256_srli_epi64(t, 48), 0x4E);  // low: top bits of high, high: of low
+    __m256i red = _mm256_xor_si256(_mm256_xor_si256(c, _mm256_slli_epi64(c, 1)),
+                                   _mm256_xor_si256(_mm256_slli_epi64(c, 2), _mm256_slli_epi64(c, 7)));
+
+    return _mm256_xor_si256(_mm256_slli_epi64(t, 16), _mm256_blend_epi32(red, c, 0xCC));
+}
+
+/* 16 blocks of one sector, two to a YMM register (VAES: one instruction does a round of
+ * both). tw holds the 8 tweak pairs; on return, the next 16 blocks'. */
+#define VAES_XTS_16(ROUND, LAST)                                                                \
+    do {                                                                                       \
+        __m256i b0, b1, b2, b3, b4, b5, b6, b7;                                                \
+        unsigned int r;                                                                        \
+        b0 = _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(in + 0)), tw[0]), rk0);    \
+        b1 = _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(in + 32)), tw[1]), rk0);   \
+        b2 = _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(in + 64)), tw[2]), rk0);   \
+        b3 = _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(in + 96)), tw[3]), rk0);   \
+        b4 = _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(in + 128)), tw[4]), rk0);  \
+        b5 = _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(in + 160)), tw[5]), rk0);  \
+        b6 = _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(in + 192)), tw[6]), rk0);  \
+        b7 = _mm256_xor_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(in + 224)), tw[7]), rk0);  \
+        for (r = 1; r < nr; r++) {                                                             \
+            __m256i rk = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(rkb + (r * 16)))); \
+            b0 = ROUND(b0, rk);                                                                \
+            b1 = ROUND(b1, rk);                                                                \
+            b2 = ROUND(b2, rk);                                                                \
+            b3 = ROUND(b3, rk);                                                                \
+            b4 = ROUND(b4, rk);                                                                \
+            b5 = ROUND(b5, rk);                                                                \
+            b6 = ROUND(b6, rk);                                                                \
+            b7 = ROUND(b7, rk);                                                                \
+        }                                                                                      \
+        _mm256_storeu_si256((__m256i*)(out + 0), _mm256_xor_si256(LAST(b0, rklast), tw[0]));    \
+        _mm256_storeu_si256((__m256i*)(out + 32), _mm256_xor_si256(LAST(b1, rklast), tw[1]));   \
+        _mm256_storeu_si256((__m256i*)(out + 64), _mm256_xor_si256(LAST(b2, rklast), tw[2]));   \
+        _mm256_storeu_si256((__m256i*)(out + 96), _mm256_xor_si256(LAST(b3, rklast), tw[3]));   \
+        _mm256_storeu_si256((__m256i*)(out + 128), _mm256_xor_si256(LAST(b4, rklast), tw[4]));  \
+        _mm256_storeu_si256((__m256i*)(out + 160), _mm256_xor_si256(LAST(b5, rklast), tw[5]));  \
+        _mm256_storeu_si256((__m256i*)(out + 192), _mm256_xor_si256(LAST(b6, rklast), tw[6]));  \
+        _mm256_storeu_si256((__m256i*)(out + 224), _mm256_xor_si256(LAST(b7, rklast), tw[7]));  \
+        for (r = 0; r < 8; r++)                                                                \
+            tw[r] = vaes_xts_mul16(tw[r]);                                                     \
+    } while (0)
+
+/* aesni_xts_sectors with 256-bit AES rounds (VAES), 16 blocks at a time: twice its speed
+ * per core. Sectors are multiples of 32 blocks. In kernel mode the caller must have saved
+ * the AVX state as well. All YMM registers are cleared on return. */
+LUKS_VAES_FN
+static void vaes_xts_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t start_iv,
+                             const uint8_t* in, uint8_t* out, size_t len) {
+    const uint8_t* rkb = encrypt ? ctx->enc_rk : ctx->dec_rk;
+    const unsigned int nr = ctx->num_rounds;
+    const unsigned int anr = ctx->aux_rounds;
+    const size_t sec_size = ctx->sector_size;
+    const __m128i mul_mask128 = _mm_set_epi32(1, 1, 1, 0x87);
+    const __m256i mul_mask = _mm256_set_epi32(1, 1, 1, 0x87, 1, 1, 1, 0x87);
+    const __m256i rk0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)rkb));
+    const __m256i rklast = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(rkb + (nr * 16))));
+    __m256i tw[8];
+    uint64_t iv = start_iv;
+
+    while (len >= sec_size) {
+        __m128i t = aesni_encrypt_one(ctx->aux_rk, anr, _mm_set_epi64x(0, (long long)iv));
+        size_t nblocks = sec_size / 16;
+
+        // the first pair: the sector's tweak and its product with x; every next pair is the
+        // previous one times x^2
+        tw[0] = _mm256_inserti128_si256(_mm256_castsi128_si256(t), aesni_xts_mul2(t, mul_mask128), 1);
+        for (unsigned int r = 1; r < 8; r++)
+            tw[r] = vaes_xts_mul2(vaes_xts_mul2(tw[r - 1], mul_mask), mul_mask);
+        if (encrypt) {
+            for (; nblocks >= 16; nblocks -= 16, in += 256, out += 256)
+                VAES_XTS_16(_mm256_aesenc_epi128, _mm256_aesenclast_epi128);
+        } else {
+            for (; nblocks >= 16; nblocks -= 16, in += 256, out += 256)
+                VAES_XTS_16(_mm256_aesdec_epi128, _mm256_aesdeclast_epi128);
+        }
+
+        len -= sec_size;
+        iv += ctx->iv_step;
+    }
+
+    luks_secure_zero(tw, sizeof(tw));
+    _mm256_zeroall();
+}
+#undef VAES_XTS_16
+#endif
+
 LUKS_AESNI_FN
 static void aesni_cbc_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t start_iv,
                               const uint8_t* in, uint8_t* out, size_t len) {
@@ -1118,7 +1249,9 @@ static void crypt_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t sta
 #ifdef LUKS_X86
     use_hw = use_hw && have_aesni;
     if (use_hw) {
-        if (ctx->mode == LUKS_MODE_XTS_PLAIN64)
+        if (ctx->mode == LUKS_MODE_XTS_PLAIN64 && have_vaes && ctx->sector_size % 256 == 0)
+            vaes_xts_sectors(ctx, encrypt, start_iv, in, out, len);
+        else if (ctx->mode == LUKS_MODE_XTS_PLAIN64)
             aesni_xts_sectors(ctx, encrypt, start_iv, in, out, len);
         else
             aesni_cbc_sectors(ctx, encrypt, start_iv, in, out, len);

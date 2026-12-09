@@ -29,6 +29,8 @@
 #define WL_MAX_WORKERS          8
 #define WL_SLOTS                2           // write pipelining depth per worker
 #define WL_CHUNK                (512 * 1024)
+#define WL_SPLIT_MIN            (128 * 1024) // a write from this size up is shared out between the workers
+#define WL_SPLIT_ALIGN          (64 * 1024)  // pieces start on this (a multiple of any sector size)
 #define WL_INLINE_READ_MAX      (64 * 1024)
 /* crypto on a borrowed stack (inline read decryption, fast writes) needs this much of it
  * left: the cipher and the burn of its leftovers after it (LUKS_BURN_STACK_BYTES) */
@@ -45,6 +47,8 @@
 
 // MinGW's ntddk.h spells this with an MSVC-only integer suffix
 #define WL_XSTATE_MASK_LEGACY   3ULL
+// what the AES-NI path needs saved: the AVX state too when it uses VAES for XTS
+#define WL_XSTATE_MASK_CRYPT    (luks_crypto_have_wide() ? (WL_XSTATE_MASK_LEGACY | 4ULL) : WL_XSTATE_MASK_LEGACY)
 
 // what current Windows sends (MinGW's mountdev.h has the FILE_ANY_ACCESS variants)
 #define WL_IOCTL_MOUNTDEV_LINK_CREATED_RW CTL_CODE(MOUNTDEVCONTROLTYPE, 4, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
@@ -81,6 +85,7 @@ void wl_log(const char* fmt, ...);
 #define LOG(fmt, ...) wl_log("%s: " fmt, __func__, ##__VA_ARGS__)
 
 typedef struct _wl_worker wl_worker;
+typedef struct _wl_split wl_split;
 
 typedef struct {
     uint8_t* buf;               // WL_CHUNK bytes, non-paged
@@ -92,6 +97,7 @@ typedef struct {
     bool busy;
     uint64_t offset;            // lower offset of the I/O in flight
     ULONG length;
+    wl_split* split;            // the I/O in flight carries part of this split write (io.c)
 } wl_slot;
 
 typedef struct _wl_volume wl_volume;
@@ -108,13 +114,14 @@ typedef struct _wl_fast_slot {
     ULONG length;
 } wl_fast_slot;
 
-// a large write shared out between the workers in WL_CHUNK pieces (io.c)
-typedef struct _wl_split {
+// a large write shared out between the workers, a piece each (io.c)
+struct _wl_split {
+    wl_volume* vol;
     PIRP irp;
     uint8_t* src;               // the caller's buffer, mapped once
-    volatile LONG left;         // pieces not done yet: the last one completes the IRP
+    volatile LONG left;         // bytes not written yet: the lower write that ends it completes the IRP
     volatile LONG status;       // the first failure
-} wl_split;
+};
 
 typedef struct _wl_piece {
     LIST_ENTRY link;            // in wl_volume.pieces

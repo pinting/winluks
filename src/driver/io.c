@@ -63,7 +63,7 @@ void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t*
     bool hw = vol->hw_aes;
     XSTATE_SAVE xs;
 
-    if (hw && !NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_LEGACY, &xs)))
+    if (hw && !NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_CRYPT, &xs)))
         hw = false;
 
     wl_crypt_iv(vol, encrypt, (payload_pos >> 9) + vol->iv_tweak, in, out, len, hw);
@@ -156,13 +156,34 @@ static uint8_t* map_irp_buffer(PIRP Irp) {
     return MmGetSystemAddressForMdlSafe(Irp->MdlAddress, (MM_PAGE_PRIORITY)(prio | MdlMappingNoExecute));
 }
 
+static void split_account(wl_split* sp, NTSTATUS Status, ULONG bytes);
+
 _Function_class_(IO_COMPLETION_ROUTINE)
 static NTSTATUS __stdcall slot_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID context) {
     wl_slot* s = context;
+    wl_split* sp = s->split;
 
     UNUSED(DeviceObject);
 
     s->iosb = Irp->IoStatus;
+    if (sp) {
+        /* part of a split write: accounted here, so that the write that ends it completes
+         * the caller's IRP without waiting for a worker to wake up; the slot's next user
+         * finds it idle and successful */
+        NTSTATUS Status = s->iosb.Status;
+
+        if (NT_SUCCESS(Status) && s->iosb.Information != s->length) {
+            LOG("volume %lu: short transfer: %Iu of %lu bytes at %I64x\n", sp->vol->number, s->iosb.Information,
+                s->length, s->offset);
+            Status = STATUS_UNEXPECTED_IO_ERROR;
+        } else if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST)
+            LOG("volume %lu: lower I/O (major %u) at %I64x+%lx failed: %08lx\n", sp->vol->number, IRP_MJ_WRITE,
+                s->offset, s->length, Status);
+        s->split = NULL;
+        s->iosb.Status = STATUS_SUCCESS;
+        s->iosb.Information = s->length;
+        split_account(sp, Status, s->length);
+    }
     KeSetEvent(&s->done, IO_NO_INCREMENT, false);
 
     return STATUS_MORE_PROCESSING_REQUIRED;
@@ -298,48 +319,103 @@ static NTSTATUS do_write(wl_volume* vol, wl_worker* w, PIRP Irp) {
     return write_range(vol, w, Irp, src, 0, IoGetCurrentIrpStackLocation(Irp)->Parameters.Write.Length);
 }
 
-static void process_piece(wl_volume* vol, wl_worker* w, wl_piece* p) {
-    wl_split* sp = p->split;
-    PIRP Irp = sp->irp;
-    NTSTATUS Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp)
-                                                        : write_range(vol, w, Irp, sp->src, p->pos, p->end);
-
+// bytes of a split write are written (or failed): the last of them completes its IRP
+static void split_account(wl_split* sp, NTSTATUS Status, ULONG bytes) {
     if (!NT_SUCCESS(Status))
         InterlockedCompareExchange(&sp->status, Status, STATUS_SUCCESS);
-    if (InterlockedDecrement(&sp->left) == 0) {
+    if (InterlockedAdd(&sp->left, -(LONG)bytes) == 0) {
+        wl_volume* vol = sp->vol;
+        PIRP Irp = sp->irp;
+
         Status = sp->status;
         ExFreePoolWithTag(sp, WL_TAG);
         finish_irp(vol, Irp, Status, NT_SUCCESS(Status) ? IoGetCurrentIrpStackLocation(Irp)->Parameters.Write.Length : 0);
     }
 }
 
-/* A write larger than a chunk is shared out between the workers, a chunk each, so that it
- * is encrypted on several CPUs at once: NTFS sends the writes that extend a file one at a
- * time (as the Cache Manager its writes of up to 4 MiB), and the caller waited for one CPU
- * to encrypt the whole of each (sequential unbuffered NTFS writes: 2.4 -> 2.9 GB/s). */
+// waits until none of the worker's slots has an I/O in flight (a split write's, from an earlier piece)
+static void idle_slots(wl_volume* vol, wl_worker* w) {
+    for (unsigned int i = 0; i < WL_SLOTS; i++)
+        slot_wait(vol, &w->slot[i], IRP_MJ_WRITE);
+}
+
+/* Encrypts a piece of a split write and sends it down without waiting for it: slot_done
+ * accounts each lower write. The piece's bytes that are never sent are accounted here. The
+ * split (and the piece in it) may be gone once the last lower write is sent. */
+static void process_piece(wl_volume* vol, wl_worker* w, wl_piece* p) {
+    wl_split* sp = p->split;
+    PIRP Irp = sp->irp;
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    uint64_t offset = (uint64_t)IrpSp->Parameters.Write.ByteOffset.QuadPart;
+    UCHAR sl_flags = IrpSp->Flags & (SL_WRITE_THROUGH | SL_FT_SEQUENTIAL_WRITE | SL_OVERRIDE_VERIFY_VOLUME);
+    const uint8_t* src = sp->src;
+    ULONG pos = p->pos, end = p->end;
+    NTSTATUS Status = STATUS_SUCCESS;
+    unsigned int next = 0;
+
+    while (pos < end) {
+        wl_slot* s = &w->slot[next];
+        ULONG clen = end - pos > WL_CHUNK ? WL_CHUNK : end - pos;
+
+        next = (next + 1) % WL_SLOTS;
+        slot_wait(vol, s, IRP_MJ_WRITE);    // only ever a split write's: its status is accounted
+        if (vol->state == WINLUKS_STATE_DEAD) {
+            Status = dead_status(vol, Irp);
+            break;
+        }
+
+        // the caller's buffer is never modified (it may be a cache page, or be written twice)
+        wl_crypt(vol, true, offset + pos, src + pos, s->buf, clen);
+
+        s->split = sp;
+        pos += clen;
+        slot_submit(vol, s, IRP_MJ_WRITE, vol->payload_offset + offset + pos - clen, clen, sl_flags);
+    }
+
+    if (pos < end)
+        split_account(sp, Status, end - pos);
+}
+
+/* A large write is shared out between the workers, so that it is encrypted on several CPUs
+ * at once: NTFS sends the writes into a file it just sized one at a time (as the Cache
+ * Manager its writes of up to 4 MiB), so the caller waits for each write's whole latency.
+ * With the workers idle it gets a piece for each (of at least 128 KiB): pieces of 512 KiB
+ * used two or three CPUs for a 1 MiB write, and sequential unbuffered NTFS writes stayed at
+ * 2.9 GB/s against 4.8 for plain NTFS (on disks whose storage is allocated already). With
+ * pieces queued already, the workers are busy with concurrent writes (ext4's, queue depth
+ * 8): pieces of 512 KiB then, as more of them only cost more lower I/Os (7.5 -> 5.5 GB/s). */
 static bool split_write(wl_volume* vol, PIRP Irp, ULONG length) {
-    ULONG n = (length + WL_CHUNK - 1) / WL_CHUNK;
+    ULONG most = (length + WL_SPLIT_MIN - 1) / WL_SPLIT_MIN, piece, n;
     wl_split* sp;
     wl_piece* p;
     uint8_t* src;
     KIRQL irql;
 
-    if (vol->num_workers < 2 || n < 2 || n > 1024 || !(src = map_irp_buffer(Irp)))
+    if (vol->num_workers < 2 || most < 2 || most > 4096 || length > MAXLONG || !(src = map_irp_buffer(Irp)))
         return false;
-    sp = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*sp) + n * sizeof(*p), WL_TAG);
+    sp = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*sp) + most * sizeof(*p), WL_TAG);
     if (!sp)
         return false;
+    sp->vol = vol;
     sp->irp = Irp;
     sp->src = src;
-    sp->left = (LONG)n;
+    sp->left = (LONG)length;
     sp->status = STATUS_SUCCESS;
     p = (wl_piece*)(sp + 1);
 
     KeAcquireSpinLock(&vol->queue_lock, &irql);
+    if (!IsListEmpty(&vol->pieces))
+        piece = WL_CHUNK;
+    else if (most > vol->num_workers) {
+        piece = (length + vol->num_workers - 1) / vol->num_workers;
+        piece = (piece + WL_SPLIT_ALIGN - 1) & ~(ULONG)(WL_SPLIT_ALIGN - 1);
+    } else
+        piece = WL_SPLIT_MIN;
+    n = (length + piece - 1) / piece;
     for (ULONG i = 0; i < n; i++) {
         p[i].split = sp;
-        p[i].pos = i * WL_CHUNK;
-        p[i].end = i + 1 < n ? (i + 1) * WL_CHUNK : length;
+        p[i].pos = i * piece;
+        p[i].end = i + 1 < n ? (i + 1) * piece : length;
         InsertTailList(&vol->pieces, &p[i].link);
     }
     KeReleaseSpinLock(&vol->queue_lock, irql);
@@ -384,6 +460,8 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
     PVOID work = Irp->Tail.Overlay.DriverContext[0];
     NTSTATUS Status;
     ULONG_PTR info = 0;
+
+    idle_slots(vol, w);
 
     if (work == WORK_READ_DECRYPT) {
         uint8_t* buf = map_irp_buffer(Irp);
@@ -442,8 +520,10 @@ static void __stdcall worker_thread(void* context) {
 
             KeReleaseSpinLock(&vol->queue_lock, irql);
 
-            if (quit)
+            if (quit) {
+                idle_slots(vol, w);
                 break;
+            }
 
             continue;
         }
@@ -509,6 +589,8 @@ static NTSTATUS alloc_slot(wl_volume* vol, wl_slot* s) {
 
     MmBuildMdlForNonPagedPool(s->full_mdl);
     KeInitializeEvent(&s->done, NotificationEvent, false);
+    s->busy = false;
+    s->split = NULL;
 
     return STATUS_SUCCESS;
 }
@@ -719,7 +801,7 @@ static bool try_fast_write(wl_volume* vol, PIRP Irp, uint64_t offset, ULONG leng
         return false;
 
     if (dev->StackSize > fs->irp->StackCount || !(src = map_irp_buffer(Irp)) ||
-        !NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_LEGACY, &xs))) {
+        !NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_CRYPT, &xs))) {
         KeAcquireSpinLock(&vol->fast_lock, &irql);
         InsertHeadList(&vol->fast_free, &fs->link);
         KeReleaseSpinLock(&vol->fast_lock, irql);
@@ -780,7 +862,7 @@ static NTSTATUS __stdcall read_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
             uint8_t* buf = map_irp_buffer(Irp);
             XSTATE_SAVE xs;
 
-            if (buf && NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_LEGACY, &xs))) {
+            if (buf && NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_CRYPT, &xs))) {
                 uint64_t pos = (uint64_t)IrpSp->Parameters.Read.ByteOffset.QuadPart;
                 borrowed_crypt(vol, false, (pos >> 9) + vol->iv_tweak, buf, buf, length);
                 KeRestoreExtendedProcessorState(&xs);
@@ -898,7 +980,7 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
     if (write) {
         if (busy && length <= WL_FAST_WRITE_CHUNK)
             queue_irp(vol, Irp, WORK_FAST_WRITE);
-        else if (length > WL_CHUNK && split_write(vol, Irp, length))
+        else if (length >= WL_SPLIT_MIN * 2 && split_write(vol, Irp, length))
             ;
         else if (!try_fast_write(vol, Irp, (uint64_t)offset, length))
             queue_irp(vol, Irp, WORK_WRITE);

@@ -347,7 +347,7 @@ static void run_selftest(void) {
     if (luks_crypto_have_hw()) {
         XSTATE_SAVE xs;
 
-        if (NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_LEGACY, &xs))) {
+        if (NT_SUCCESS(KeSaveExtendedProcessorState(WL_XSTATE_MASK_CRYPT, &xs))) {
             r = luks_crypto_selftest(true, scratch, ctx);
             KeRestoreExtendedProcessorState(&xs);
 
@@ -360,7 +360,7 @@ static void run_selftest(void) {
 
     wl.hw_aes = hw;
     wl.selftest = WL_SELFTEST_PASSED;
-    LOG("crypto self-test passed, AES-NI %s\n", hw ? "in use" : "not available");
+    LOG("crypto self-test passed, AES-NI %s\n", !hw ? "not available" : luks_crypto_have_wide() ? "in use, with VAES" : "in use");
 
 end:
     if (scratch)

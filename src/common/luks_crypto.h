@@ -54,6 +54,10 @@ void luks_crypto_detect_cpu(void);
 // True if AES-NI (or equivalent) is available and detected.
 bool luks_crypto_have_hw(void);
 
+// True if the AES-NI path uses 256-bit AES rounds (VAES, AVX2) for XTS: in kernel mode the
+// caller of the hw path must then save the AVX state as well as the legacy SSE state.
+bool luks_crypto_have_wide(void);
+
 int luks_crypto_init(luks_crypto_ctx* ctx, uint32_t cipher, uint32_t mode,
                      uint32_t sector_size, const uint8_t* key, uint32_t key_len);
 
