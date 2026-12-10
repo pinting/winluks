@@ -43,7 +43,7 @@ for %%F in (winluks.sys winluks.exe winlukstray.exe) do (
 echo Checking system PATH cleanup...
 powershell -NoProfile -Command ^
     "$dir = $env:INSTALL_DIR.TrimEnd('\');" ^
-    "$other = @(Get-ChildItem -Path $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -ine 'uninstall-winluks.bat' });" ^
+    "$other = @(Get-ChildItem -Path $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'uninstall-winluks.bat', 'uninstall-winext4.bat' });" ^
     "if ($other.Count -eq 0) {" ^
     "  $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');" ^
     "  if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' };" ^
@@ -52,13 +52,12 @@ powershell -NoProfile -Command ^
     "} else { Write-Host ('Kept ' + $dir + ' in PATH (other tools still installed).') }"
 
 echo WinLUKS uninstallation complete.
-if /I "%~f0"=="%INSTALL_DIR%\uninstall-winluks.bat" (
-    powershell -NoProfile -Command "Start-Process -WindowStyle Hidden -FilePath $env:ComSpec -ArgumentList '/c','timeout /t 1 /nobreak >nul & del /F /Q \"' + $env:INSTALL_DIR + '\uninstall-winluks.bat\"'" >nul 2>&1
-) else (
+if /I not "%~f0"=="%INSTALL_DIR%\uninstall-winluks.bat" (
     if exist "%INSTALL_DIR%\uninstall-winluks.bat" del /F /Q "%INSTALL_DIR%\uninstall-winluks.bat" >nul 2>&1
+    exit /b 0
 )
-endlocal
-exit /b 0
+rem the installed copy deletes itself: the goto ends the batch file, the line is already read
+(goto) 2>nul & del /F /Q "%~f0" & ver >nul
 
 :refused
 if exist "%INSTALL_DIR%\winlukstray.exe" powershell -NoProfile -Command "Start-Process -FilePath (Join-Path $env:INSTALL_DIR 'winlukstray.exe')" >nul 2>&1
