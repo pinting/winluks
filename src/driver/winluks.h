@@ -150,6 +150,7 @@ struct _wl_volume {
     PVOID work;                 // preallocated work item for teardown from a PnP callback (volume.c)
     EX_RUNDOWN_REF rundown;     // held by every IRP in flight
     volatile LONG teardown_started;
+    volatile LONG device_gone;  // the underlying device was removed (also if a close was under way just then)
 
     // underlying device
     UNICODE_STRING lower_path;
@@ -197,6 +198,7 @@ struct _wl_volume {
     LIST_ENTRY pieces;          // pieces of split writes (wl_piece): taken next
     KSEMAPHORE queue_sem;
     volatile LONG quit;
+    ULONG turn;                 // dequeues so far (queue_lock): now and then the plain queue goes first
     ULONG num_workers;
     wl_worker workers[WL_MAX_WORKERS];
 
@@ -262,7 +264,7 @@ void wl_close_all(bool force);
 void wl_flush_all_lower(void);
 NTSTATUS wl_lower_ioctl(wl_volume* vol, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen, ULONG_PTR* ret_len);
 NTSTATUS wl_lower_sync_io(wl_volume* vol, UCHAR major, uint64_t offset, ULONG length, PMDL mdl, PIRP irp, UCHAR sl_flags);
-void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only);
+NTSTATUS wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only);
 
 // io.c
 NTSTATUS wl_start_workers(wl_volume* vol);

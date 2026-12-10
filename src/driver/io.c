@@ -239,8 +239,17 @@ static void slot_submit(wl_volume* vol, wl_slot* s, UCHAR major, uint64_t offset
 
     if (dev->StackSize > Irp->StackCount) {
         // the lower stack grew after we allocated our IRPs (very unusual)
+        wl_split* sp = s->split;
+
+        s->split = NULL;
         s->iosb.Status = STATUS_INVALID_DEVICE_STATE;
         s->iosb.Information = 0;
+        if (sp) {
+            // slot_done won't run: account the bytes here, or the caller's IRP never completes
+            s->iosb.Status = STATUS_SUCCESS;
+            s->iosb.Information = length;
+            split_account(sp, STATUS_INVALID_DEVICE_STATE, length);
+        }
         KeSetEvent(&s->done, IO_NO_INCREMENT, false);
         return;
     }
@@ -461,7 +470,9 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
     NTSTATUS Status;
     ULONG_PTR info = 0;
 
-    idle_slots(vol, w);
+    /* Only the work that uses the worker's slots waits for the lower writes of an earlier
+     * split write in them: the rest (decrypting, sending small requests down) would stand
+     * behind up to a megabyte of writes for nothing. */
 
     if (work == WORK_READ_DECRYPT) {
         uint8_t* buf = map_irp_buffer(Irp);
@@ -482,14 +493,17 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
         forward_read(vol, Irp);
         return;     // read_done finishes it
     } else if (work == WORK_WRITE || work == WORK_FAST_WRITE) {
+        idle_slots(vol, w);
         Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_write(vol, w, Irp);
         if (NT_SUCCESS(Status))
             info = IrpSp->Parameters.Write.Length;
     } else if (work == WORK_READ_FALLBACK || work == WORK_FORWARD_READ) {
+        idle_slots(vol, w);
         Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_read_fallback(vol, w, Irp);
         if (NT_SUCCESS(Status))
             info = IrpSp->Parameters.Read.Length;
     } else if (work == WORK_FLUSH_FALLBACK) {
+        idle_slots(vol, w);
         if (vol->state == WINLUKS_STATE_DEAD)
             Status = dead_status(vol, Irp);
         else {
@@ -528,7 +542,10 @@ static void __stdcall worker_thread(void* context) {
             continue;
         }
 
-        if (!IsListEmpty(&vol->quick))
+        // quick work first, but not forever: every eighth turn goes to the plain queue
+        if ((++vol->turn & 7) == 0 && !IsListEmpty(&vol->queue))
+            le = RemoveHeadList(&vol->queue);
+        else if (!IsListEmpty(&vol->quick))
             le = RemoveHeadList(&vol->quick);
         else if (!IsListEmpty(&vol->pieces)) {
             le = RemoveHeadList(&vol->pieces);
@@ -918,8 +935,9 @@ static NTSTATUS __stdcall flush_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOI
 }
 
 static bool can_forward(wl_volume* vol, PIRP Irp) {
-    // our stack location plus every location the lower stack needs
-    return Irp->CurrentLocation > vol->lower_dev->StackSize;
+    // our stack location plus every location the lower stack needs, and a device that takes
+    // the caller's MDL (a buffered one would look for a system buffer the IRP doesn't have)
+    return (vol->lower_dev->Flags & DO_DIRECT_IO) && Irp->CurrentLocation > vol->lower_dev->StackSize;
 }
 
 // sends a read (pending, checked, with a spare stack location) down; read_done decrypts it
@@ -1005,6 +1023,11 @@ static NTSTATUS volume_flush(wl_volume* vol, PIRP Irp) {
 
     if (!ExAcquireRundownProtection(&vol->rundown))
         return wl_complete(Irp, dead_status(vol, Irp), 0);
+
+    if (vol->state == WINLUKS_STATE_DEAD) {
+        ExReleaseRundownProtection(&vol->rundown);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
+    }
 
     IoMarkIrpPending(Irp);
 
@@ -1275,7 +1298,13 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
 
     if (!ExAcquireRundownProtection(&vol->rundown)) {
         ExFreePoolWithTag(out, WL_TAG);
-        return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
+    }
+
+    if (vol->state == WINLUKS_STATE_DEAD) {
+        ExReleaseRundownProtection(&vol->rundown);
+        ExFreePoolWithTag(out, WL_TAG);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
     }
 
     Status = wl_lower_ioctl(vol, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, out, ooff + m * sizeof(DEVICE_DATA_SET_RANGE), NULL, 0, NULL);

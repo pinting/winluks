@@ -311,6 +311,16 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
     IoDeleteSymbolicLink(&wl.link_name);
     IoDeleteDevice(wl.ctldev);
 
+    /* A completion routine lets go of its volume (the rundown) a few instructions before it
+     * returns: nothing waits for those, and they're in the image about to be unloaded. */
+    KeFlushQueuedDpcs();
+    {
+        LARGE_INTEGER t;
+
+        t.QuadPart = -100 * 10000;
+        KeDelayExecutionThread(KernelMode, false, &t);
+    }
+
     ExDeleteResourceLite(&wl.lock);
 
     boot_state_close();
@@ -435,7 +445,11 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
     ext->type = WL_TYPE_CONTROL;
 
     // SYSTEM and Administrators only: the control device unlocks volumes
-    wl_set_device_sd(wl.ctldev, true);
+    Status = wl_set_device_sd(wl.ctldev, true);
+    if (!NT_SUCCESS(Status)) {
+        IoDeleteDevice(wl.ctldev);
+        goto fail;
+    }
 
     // without it a hibernation could write a volume key to disk: no driver then
     Status = wl_power_init();

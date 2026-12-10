@@ -49,7 +49,8 @@ static void unlock_list(void) {
 // Volumes: the same, plus Everyone may open the volume itself to read its attributes (as
 // Explorer and others do), but not to read the raw plaintext. This ACL applies to direct
 // opens of the volume only; files are protected by the file system's own ACLs.
-void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only) {
+// A device whose ACL couldn't be set must not be used: the default lets everyone read it.
+NTSTATUS wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only) {
     static sid2 system_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_LOCAL_SYSTEM_RID, 0 } };
     static sid2 admins_sid = { SID_REVISION, 2, { SECURITY_NT_AUTHORITY }, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS } };
     static sid2 world_sid = { SID_REVISION, 1, { SECURITY_WORLD_SID_AUTHORITY }, { SECURITY_WORLD_RID, 0 } };
@@ -65,7 +66,7 @@ void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only) {
     acl = ExAllocatePoolWithTag(PagedPool, acl_size, WL_TAG);
     if (!acl) {
         LOG("out of memory\n");
-        return;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     Status = RtlCreateAcl(acl, acl_size, ACL_REVISION);
@@ -83,14 +84,14 @@ void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only) {
     if (!NT_SUCCESS(Status)) {
         LOG("building security descriptor failed: %08lx\n", Status);
         ExFreePoolWithTag(acl, WL_TAG);
-        return;
+        return Status;
     }
 
     Status = ObOpenObjectByPointer(devobj, OBJ_KERNEL_HANDLE, NULL, WRITE_DAC, WL_DEVICE_TYPE, KernelMode, &h);
     if (!NT_SUCCESS(Status)) {
         LOG("ObOpenObjectByPointer returned %08lx\n", Status);
         ExFreePoolWithTag(acl, WL_TAG);
-        return;
+        return Status;
     }
 
     Status = ZwSetSecurityObject(h, DACL_SECURITY_INFORMATION, &sd);
@@ -99,6 +100,7 @@ void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only) {
 
     ZwClose(h);
     ExFreePoolWithTag(acl, WL_TAG);
+    return Status;
 }
 
 /* ------------------------------------------------------------------------
@@ -355,8 +357,9 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
     NTSTATUS Status;
 
     if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE)) {
-        if (vol->teardown_started)
-            return STATUS_SUCCESS;
+        // a close under way may still fail (files in use) and leave the volume open
+        if (InterlockedCompareExchange(&vol->teardown_started, 0, 0))
+            return vol->state == WINLUKS_STATE_DEAD ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 
         LOG("volume %lu: underlying device query-remove\n", vol->number);
 
@@ -369,12 +372,18 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
 
         return STATUS_SUCCESS;
     } else if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE)) {
+        // first of all: a close under way that fails looks at it (teardown_failed)
+        InterlockedExchange(&vol->device_gone, 1);
+
         if (InterlockedCompareExchange(&vol->teardown_started, 0, 0))
             return STATUS_SUCCESS;
 
         LOG("volume %lu: underlying device removed without warning\n", vol->number);
 
-        // Surprise removal: fail everything from now on, tear down asynchronously.
+        /* Surprise removal: fail everything from now on, tear down asynchronously. The flag
+         * first, so that no request is refused as if the volume had just been closed (see
+         * dead_status in io.c). */
+        vol->devobj->Flags |= DO_VERIFY_VOLUME;
         InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
 
         if (!queue_work(vol, true, false, NULL))
@@ -402,20 +411,17 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h) {
 
     *h = NULL;
 
+    // nothing mounted: make sure nothing can mount from now on. In one go: a file system that
+    // mounted in between would lose its volume without being dismounted.
     IoAcquireVpbSpinLock(&irql);
-    mounted = vol->devobj->Vpb && (vol->devobj->Vpb->Flags & VPB_MOUNTED);
+    vpb = vol->devobj->Vpb;
+    mounted = vpb && (vpb->Flags & VPB_MOUNTED);
+    if (vpb && !mounted)
+        vpb->Flags |= VPB_LOCKED;
     IoReleaseVpbSpinLock(irql);
 
-    if (!mounted) {
-        // nothing mounted: make sure nothing can mount from now on
-        IoAcquireVpbSpinLock(&irql);
-        vpb = vol->devobj->Vpb;
-        if (vpb && !(vpb->Flags & VPB_MOUNTED))
-            vpb->Flags |= VPB_LOCKED;
-        IoReleaseVpbSpinLock(irql);
-
+    if (!mounted)
         return STATUS_SUCCESS;
-    }
 
     InitializeObjectAttributes(&oa, &vol->devname, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
 
@@ -494,6 +500,20 @@ static void free_volume_resources(wl_volume* vol) {
     }
 }
 
+/* A close that didn't go ahead (the volume is in use): it can be tried again. The device may
+ * have been removed meanwhile, and its notification ignored because of that close: then the
+ * volume is torn down after all. */
+static void teardown_failed(wl_volume* vol) {
+    InterlockedExchange(&vol->teardown_started, 0);
+
+    if (InterlockedCompareExchange(&vol->device_gone, 0, 0)) {
+        vol->devobj->Flags |= DO_VERIFY_VOLUME;
+        InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
+        if (!queue_work(vol, true, false, NULL))
+            LOG("volume %lu: couldn't queue teardown\n", vol->number);
+    }
+}
+
 /* Closes a volume. force: dismount even with open files. device_gone: the
  * underlying device has disappeared. in_pnp_callback: called from our own PnP
  * notification callback, which can't unregister itself. */
@@ -511,7 +531,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
      * removal, from going ahead. */
     if (!force && !device_gone && vol->data_opens > 0) {
         LOG("volume %lu: in use: %ld handle(s) open on the raw volume\n", vol->number, vol->data_opens);
-        InterlockedExchange(&vol->teardown_started, 0);
+        teardown_failed(vol);
         return STATUS_DEVICE_BUSY;
     }
 
@@ -539,7 +559,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
         if (!device_gone)
             InterlockedExchange(&vol->no_target_relation, 0);
         InterlockedCompareExchange(&vol->state, WINLUKS_STATE_ACTIVE, WINLUKS_STATE_CLOSING);
-        InterlockedExchange(&vol->teardown_started, 0);
+        teardown_failed(vol);
         ObDereferenceObject(devobj);
         return Status;
     }
@@ -1040,6 +1060,21 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
         goto end;
     }
 
+    /* Already open? Found again below, under the lock that inserts; here it spares the caller
+     * the seconds lock_lower waits for our own exclusive handle. */
+    lock_list_shared();
+    for (le = wl.volumes.Flink; le != &wl.volumes; le = le->Flink) {
+        wl_volume* v = CONTAINING_RECORD(le, wl_volume, list_entry);
+
+        if (v->lower_base == fo->DeviceObject) {
+            Status = STATUS_DEVICE_BUSY;
+            break;
+        }
+    }
+    unlock_list();
+    if (!NT_SUCCESS(Status))
+        goto end;
+
     number = (ULONG)InterlockedIncrement(&wl.next_number);
 
     format_devname(number, devname_buf, &devname);
@@ -1208,7 +1243,9 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     devobj->StackSize = (CCHAR)(vol->lower_dev->StackSize + 1);
     devobj->SectorSize = (USHORT)vol->sector_size;
 
-    wl_set_device_sd(devobj, false);
+    Status = wl_set_device_sd(devobj, false);
+    if (!NT_SUCCESS(Status))
+        goto end;
 
     Status = wl_start_workers(vol);
     if (!NT_SUCCESS(Status))
@@ -1239,6 +1276,11 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
         Status = STATUS_POWER_STATE_INVALID;
 
     if (NT_SUCCESS(Status)) {
+        /* From here on a close, a power transition or a removal can find the volume. Its
+         * teardown waits until the open is done with it (the rundown), and the object outlives
+         * a teardown of our own (the reference). */
+        ObReferenceObject(devobj);
+        ExAcquireRundownProtection(&vol->rundown);
         InsertTailList(&wl.volumes, &vol->list_entry);
         wl.num_volumes++;
         wl_update_unload();
@@ -1277,11 +1319,14 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     if (!NT_SUCCESS(Status)) {
         NTSTATUS open_status = Status;
 
+        ExReleaseRundownProtection(&vol->rundown);
+
         // nothing is mounted yet, so a forced teardown doesn't fail; vol is gone afterwards
         Status = wl_teardown(vol, true, false, false);
         if (!NT_SUCCESS(Status))
             LOG("volume %lu: undoing the open: %08lx\n", vol->number, Status);
 
+        ObDereferenceObject(devobj);
         Status = open_status;
         goto end;
     }
@@ -1297,6 +1342,9 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     reply->sector_size = vol->sector_size;
     reply->length = vol->length;
     RtlCopyMemory(reply->device_name, vol->devname.Buffer, vol->devname.Length);
+
+    ExReleaseRundownProtection(&vol->rundown);
+    ObDereferenceObject(devobj);
 
     RtlSecureZeroMemory(req, sizeof(winluks_open_request));
     ExFreePoolWithTag(req, WL_TAG);

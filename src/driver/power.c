@@ -31,7 +31,9 @@ static PCALLBACK_OBJECT cb_obj;
 static PVOID cb_reg;
 static PIO_WORKITEM close_work;
 static KEVENT close_done;
-static volatile LONG close_queued;
+static FAST_MUTEX close_lock;       // protects the two below and the state of close_done
+static bool close_running;
+static bool close_again;            // another transition began while the closing ran
 
 // SYSTEM_POWER_CAPABILITIES, which the kernel headers don't declare
 typedef struct {
@@ -133,19 +135,29 @@ bool wl_fast_startup_on(void) {
 
 _Function_class_(IO_WORKITEM_ROUTINE)
 static void __stdcall close_routine(PDEVICE_OBJECT DeviceObject, PVOID context) {
-    ULONG before = wl_count_volumes(), after;
+    bool again;
 
     UNUSED(DeviceObject);
     UNUSED(context);
 
-    wl_close_all(true);
+    do {
+        ULONG before = wl_count_volumes(), after;
 
-    after = wl_count_volumes();
-    InterlockedAdd(&wl.power_closes, (LONG)(before - after));
-    LOG("closed %lu volume(s) before the power transition%s\n", before - after, after ? "; some are still open" : "");
+        wl_close_all(true);
 
-    InterlockedExchange(&close_queued, 0);
-    KeSetEvent(&close_done, IO_NO_INCREMENT, false);
+        after = wl_count_volumes();
+        InterlockedAdd(&wl.power_closes, (LONG)(before - after));
+        LOG("closed %lu volume(s) before the power transition%s\n", before - after, after ? "; some are still open" : "");
+
+        ExAcquireFastMutex(&close_lock);
+        again = close_again;
+        close_again = false;
+        if (!again) {
+            close_running = false;
+            KeSetEvent(&close_done, IO_NO_INCREMENT, false);
+        }
+        ExReleaseFastMutex(&close_lock);
+    } while (again);
 }
 
 _Function_class_(CALLBACK_FUNCTION)
@@ -185,10 +197,16 @@ static void __stdcall power_callback(PVOID context, PVOID arg1, PVOID arg2) {
 
     LOG("leaving S0, and Windows may write the hibernation file: closing %lu volume(s)\n", n);
 
-    if (InterlockedCompareExchange(&close_queued, 1, 0) == 0) {
-        KeClearEvent(&close_done);
+    // close_done is only set by a run that started after this point
+    ExAcquireFastMutex(&close_lock);
+    KeClearEvent(&close_done);
+    if (close_running)
+        close_again = true;
+    else {
+        close_running = true;
         IoQueueWorkItem(close_work, close_routine, DelayedWorkQueue, NULL);
     }
+    ExReleaseFastMutex(&close_lock);
 
     timeout.QuadPart = -(LONGLONG)CLOSE_TIMEOUT_S * 10000000;
     Status = KeWaitForSingleObject(&close_done, Executive, KernelMode, false, &timeout);
@@ -202,6 +220,8 @@ NTSTATUS wl_power_init(void) {
     NTSTATUS Status;
 
     KeInitializeEvent(&close_done, NotificationEvent, true);
+    ExInitializeFastMutex(&close_lock);
+    close_running = close_again = false;
 
     close_work = IoAllocateWorkItem(wl.ctldev);
     if (!close_work)

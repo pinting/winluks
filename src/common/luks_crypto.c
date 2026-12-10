@@ -120,7 +120,14 @@ void luks_burn_stack(void) {
 }
 
 void luks_clear_xmm(void) {
-#if defined(__GNUC__) && defined(__x86_64__)
+#if defined(__GNUC__) && defined(_WIN32) && defined(__x86_64__)
+    /* XMM6-15 are callee-saved in the Windows ABI: the AES functions restore their callers'
+     * values on return, which leaves no key in them. Naming them here would only make this
+     * function's prologue store them (round keys, at that point) on the stack. */
+    __asm__ __volatile__("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2\n\t"
+                         "pxor %%xmm3, %%xmm3\n\tpxor %%xmm4, %%xmm4\n\tpxor %%xmm5, %%xmm5"
+                         ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5");
+#elif defined(__GNUC__) && defined(__x86_64__)
     __asm__ __volatile__("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2\n\tpxor %%xmm3, %%xmm3\n\t"
                          "pxor %%xmm4, %%xmm4\n\tpxor %%xmm5, %%xmm5\n\tpxor %%xmm6, %%xmm6\n\tpxor %%xmm7, %%xmm7\n\t"
                          "pxor %%xmm8, %%xmm8\n\tpxor %%xmm9, %%xmm9\n\tpxor %%xmm10, %%xmm10\n\tpxor %%xmm11, %%xmm11\n\t"
