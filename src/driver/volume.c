@@ -407,7 +407,7 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h) {
     NTSTATUS Status, lock_status;
     PVPB vpb;
     KIRQL irql;
-    bool mounted;
+    bool mounted, stuck = false;
 
     *h = NULL;
 
@@ -463,7 +463,17 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h) {
     vpb = vol->devobj->Vpb;
     if (vpb && !(vpb->Flags & VPB_MOUNTED))
         vpb->Flags |= VPB_LOCKED;
+    else if (vpb && !NT_SUCCESS(Status))
+        stuck = true;
     IoReleaseVpbSpinLock(irql);
+
+    /* It isn't: it couldn't write what the dismount had to (the disk was pulled out during the
+     * close, say). Like a removed medium then: it verifies, fails and lets go. Otherwise it
+     * would keep the deleted device, and the driver could never unload. */
+    if (stuck) {
+        LOG("volume %lu: still mounted: as if its medium were removed\n", vol->number);
+        vol->devobj->Flags |= DO_VERIFY_VOLUME;
+    }
 
     return STATUS_SUCCESS;
 }
@@ -565,6 +575,10 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
         ObDereferenceObject(devobj);
         return Status;
     }
+
+    // the device went while we were closing: the file system must see a removed medium
+    if (InterlockedCompareExchange(&vol->device_gone, 0, 0))
+        devobj->Flags |= DO_VERIFY_VOLUME;
 
     // from here on, every request fails
     InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
