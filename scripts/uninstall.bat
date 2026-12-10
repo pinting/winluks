@@ -19,19 +19,20 @@ set "TASK_NAME=WinLuksTray"
 echo Stopping winlukstray.exe...
 taskkill /F /IM winlukstray.exe >nul 2>&1
 
+rem the driver goes before anything else is removed: that is refused while a container is open
+if exist "%INSTALL_DIR%\winluks.exe" (
+    echo Uninstalling WinLUKS driver...
+    "%INSTALL_DIR%\winluks.exe" uninstall || goto refused
+) else (
+    sc stop WinLUKS >nul 2>&1
+    sc delete WinLUKS >nul 2>&1
+)
+
 echo Removing logon auto-start task...
 schtasks /Query /TN "%TASK_NAME%" >nul 2>&1
 if not errorlevel 1 (
     schtasks /Delete /TN "%TASK_NAME%" /F >nul
     echo Removed %TASK_NAME% auto-start task.
-)
-
-if exist "%INSTALL_DIR%\winluks.exe" (
-    echo Uninstalling WinLUKS driver...
-    "%INSTALL_DIR%\winluks.exe" uninstall || exit /b 1
-) else (
-    sc stop WinLUKS >nul 2>&1
-    sc delete WinLUKS >nul 2>&1
 )
 
 echo Removing installed WinLUKS files from %INSTALL_DIR%...
@@ -58,3 +59,8 @@ if /I "%~f0"=="%INSTALL_DIR%\uninstall-winluks.bat" (
 )
 endlocal
 exit /b 0
+
+:refused
+if exist "%INSTALL_DIR%\winlukstray.exe" powershell -NoProfile -Command "Start-Process -FilePath (Join-Path $env:INSTALL_DIR 'winlukstray.exe')" >nul 2>&1
+echo WinLUKS was not uninstalled.
+exit /b 1
