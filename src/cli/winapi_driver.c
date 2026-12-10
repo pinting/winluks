@@ -1,16 +1,24 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Driver control device IOCTLs and Windows service management. */
+/* Driver control device IOCTLs and PnP bus (ROOT\WINLUKS) installation/management. */
 
 #include "winapi.h"
+#include <initguid.h>
+#include <devguid.h>
+#include <setupapi.h>
+#include <newdev.h>
+#include <wincrypt.h>
+#include <cfgmgr32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
+#define WINLUKS_HWID L"ROOT\\WINLUKS"
+
 /* ------------------------------------------------------------------------
- * Driver
+ * Driver control I/O
  * ------------------------------------------------------------------------ */
 
 DWORD wl_enable_privilege(const WCHAR* name) {
@@ -38,43 +46,72 @@ DWORD wl_enable_privilege(const WCHAR* name) {
     return err == ERROR_NOT_ALL_ASSIGNED ? ERROR_PRIVILEGE_NOT_HELD : err;
 }
 
-DWORD wl_open_control(HANDLE* h) {
-    DWORD err, state, start_err = ERROR_SUCCESS;
+static bool hwid_matches(const WCHAR* multi_sz, const WCHAR* want) {
+    for (const WCHAR* p = multi_sz; *p; p += wcslen(p) + 1) {
+        if (!_wcsicmp(p, want))
+            return true;
+    }
+    return false;
+}
 
-    // Demand start: if the control device doesn't exist, start the service. A previous
-    // stop may still be finishing (STOP_PENDING until the image is unloaded), during which
-    // StartService says "already running", or right after it reports STOPPED, "file not
-    // found"; wait that out rather than failing.
-    for (int attempt = 0; attempt < 30; attempt++) {
-        *h = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0,
-                         NULL);
+static bool has_bus_devnode(bool* disabled_out) {
+    HDEVINFO hdev;
+    SP_DEVINFO_DATA did;
+    bool found = false;
+
+    if (disabled_out)
+        *disabled_out = false;
+
+    hdev = SetupDiGetClassDevsW(&GUID_DEVCLASS_SYSTEM, L"ROOT", NULL, 0);
+    if (hdev == INVALID_HANDLE_VALUE)
+        return false;
+
+    did.cbSize = sizeof(did);
+    for (DWORD idx = 0; SetupDiEnumDeviceInfo(hdev, idx, &did); idx++) {
+        WCHAR hwids[256];
+        memset(hwids, 0, sizeof(hwids));
+        if (SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_HARDWAREID, NULL, (PBYTE)hwids,
+                                              sizeof(hwids) - 2 * sizeof(WCHAR), NULL) &&
+            hwid_matches(hwids, WINLUKS_HWID)) {
+            found = true;
+            if (disabled_out) {
+                ULONG status = 0, problem = 0;
+                if (CM_Get_DevNode_Status(&status, &problem, did.DevInst, 0) == CR_SUCCESS &&
+                    (status & DN_HAS_PROBLEM) && problem == CM_PROB_DISABLED)
+                    *disabled_out = true;
+            }
+            break;
+        }
+    }
+
+    SetupDiDestroyDeviceInfoList(hdev);
+    return found;
+}
+
+DWORD wl_open_control(HANDLE* h) {
+    DWORD err = ERROR_FILE_NOT_FOUND;
+
+    // If PnP is still starting ROOT\WINLUKS right after boot or install, wait briefly.
+    for (int attempt = 0; attempt < 20; attempt++) {
+        *h = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                         OPEN_EXISTING, 0, NULL);
         if (*h != INVALID_HANDLE_VALUE)
             return ERROR_SUCCESS;
 
         err = GetLastError();
-        if (err != ERROR_FILE_NOT_FOUND)
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NOT_READY)
             return err;
 
-        state = wl_service_state();
-        if (state == 0)
+        bool disabled = false;
+        if (!has_bus_devnode(&disabled))
             return ERROR_SERVICE_DOES_NOT_EXIST;
+        if (disabled)
+            return ERROR_SERVICE_DISABLED;
 
-        if (state == SERVICE_STOPPED) {
-            err = wl_service_start();
-            if (err == ERROR_SUCCESS)
-                continue;
-            if (err != ERROR_SERVICE_ALREADY_RUNNING && err != ERROR_FILE_NOT_FOUND)
-                return err;
-            start_err = err;
-        }
-
-        Sleep(500);
+        Sleep(250);
     }
 
-    if (wl_service_state() == SERVICE_STOP_PENDING)
-        return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
-
-    return start_err != ERROR_SUCCESS ? start_err : ERROR_SERVICE_REQUEST_TIMEOUT;
+    return err;
 }
 
 // The service's current state (SERVICE_RUNNING, ...), or 0 if it isn't installed.
@@ -199,240 +236,344 @@ DWORD wl_driver_log(HANDLE ctl, char** text, DWORD* len) {
 }
 
 /* ------------------------------------------------------------------------
- * Service
+ * PnP Bus Driver Installation & Removal (ROOT\WINLUKS)
  * ------------------------------------------------------------------------ */
 
 bool wl_service_installed(void) {
-    SC_HANDLE scm, svc;
+    return has_bus_devnode(NULL) || wl_service_state() != 0;
+}
 
-    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!scm)
-        return false;
+static DWORD set_bus_devnode_enabled(bool enable) {
+    HDEVINFO hdev;
+    SP_DEVINFO_DATA did;
+    SP_PROPCHANGE_PARAMS pcp;
+    DWORD err = ERROR_SERVICE_DOES_NOT_EXIST;
 
-    svc = OpenServiceW(scm, WINLUKS_SERVICE_NAME, SERVICE_QUERY_STATUS);
-    if (svc)
-        CloseServiceHandle(svc);
+    hdev = SetupDiGetClassDevsW(&GUID_DEVCLASS_SYSTEM, L"ROOT", NULL, 0);
+    if (hdev == INVALID_HANDLE_VALUE)
+        return GetLastError();
 
-    CloseServiceHandle(scm);
+    did.cbSize = sizeof(did);
+    for (DWORD idx = 0; SetupDiEnumDeviceInfo(hdev, idx, &did); idx++) {
+        WCHAR hwids[256];
+        memset(hwids, 0, sizeof(hwids));
+        if (SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_HARDWAREID, NULL, (PBYTE)hwids,
+                                              sizeof(hwids) - 2 * sizeof(WCHAR), NULL) &&
+            hwid_matches(hwids, WINLUKS_HWID)) {
+            memset(&pcp, 0, sizeof(pcp));
+            pcp.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+            pcp.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+            pcp.StateChange = enable ? DICS_ENABLE : DICS_DISABLE;
+            pcp.Scope = DICS_FLAG_GLOBAL;
+            pcp.HwProfile = 0;
 
-    return svc != NULL;
+            if (!SetupDiSetClassInstallParamsW(hdev, &did, &pcp.ClassInstallHeader, sizeof(pcp)) ||
+                !SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hdev, &did)) {
+                err = GetLastError();
+            } else {
+                SP_DEVINSTALL_PARAMS_W dip;
+                dip.cbSize = sizeof(dip);
+                if (SetupDiGetDeviceInstallParamsW(hdev, &did, &dip) &&
+                    (dip.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART)))
+                    err = ERROR_SUCCESS_REBOOT_REQUIRED;
+                else
+                    err = ERROR_SUCCESS;
+            }
+            break;
+        }
+    }
+
+    SetupDiDestroyDeviceInfoList(hdev);
+    return err;
 }
 
 DWORD wl_service_start(void) {
-    SC_HANDLE scm, svc;
-    DWORD err = ERROR_SUCCESS;
-
-    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!scm)
-        return GetLastError();
-
-    svc = OpenServiceW(scm, WINLUKS_SERVICE_NAME, SERVICE_START | SERVICE_QUERY_STATUS);
-    if (!svc) {
-        err = GetLastError();
-        CloseServiceHandle(scm);
+    HANDLE ctl;
+    DWORD err = set_bus_devnode_enabled(true);
+    if (err != ERROR_SUCCESS && err != ERROR_SUCCESS_REBOOT_REQUIRED)
         return err;
+    if (wl_open_control(&ctl) == ERROR_SUCCESS) {
+        CloseHandle(ctl);
+        return ERROR_SUCCESS;
     }
-
-    if (!StartServiceW(svc, 0, NULL))
-        err = GetLastError();
-
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-
-    return err;
+    return ERROR_SUCCESS;
 }
 
-/* Writes out modified pages and drops the standby list. Pages that the memory manager still
- * caches for files of a closed (dismounted) volume keep those files' objects, and with them
- * the volume's device object, alive; the driver can't unload until they're gone. Only done
- * when the driver is being stopped and the stop is pending. */
-static void release_cached_pages(void) {
-    typedef LONG (NTAPI *nt_set_system_information)(ULONG, PVOID, ULONG);
-    nt_set_system_information fn;
-    ULONG cmd;
+// Imports a sibling winluks.cer into LocalMachine\Root and LocalMachine\TrustedPublisher
+// so Windows accepts our test-signed PnP catalog non-interactively.
+static void trust_sibling_cert(const WCHAR* inf_path) {
+    WCHAR cer_path[MAX_PATH];
+    WCHAR* slash;
+    HANDLE f;
+    BYTE buf[8192];
+    DWORD n = 0;
 
-    fn = (nt_set_system_information)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetSystemInformation");
-    if (!fn || wl_enable_privilege(L"SeProfileSingleProcessPrivilege") != ERROR_SUCCESS)
+    wcsncpy(cer_path, inf_path, MAX_PATH - 1);
+    cer_path[MAX_PATH - 1] = 0;
+    slash = wcsrchr(cer_path, L'\\');
+    if (!slash)
+        return;
+    wcsncpy(slash + 1, L"winluks.cer", (size_t)(MAX_PATH - (slash + 1 - cer_path) - 1));
+
+    f = CreateFileW(cer_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    if (!ReadFile(f, buf, sizeof(buf), &n, NULL) || n == 0) {
+        CloseHandle(f);
+        return;
+    }
+    CloseHandle(f);
+
+    static const WCHAR* stores[] = { L"Root", L"TrustedPublisher" };
+    for (int i = 0; i < 2; i++) {
+        HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                                      CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG, stores[i]);
+        if (!st)
+            st = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, stores[i]);
+        if (st) {
+            CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, buf, n, CERT_STORE_ADD_REPLACE_EXISTING, NULL);
+            CertCloseStore(st, 0);
+        }
+    }
+}
+
+// Stops and deletes any pre-PnP legacy SCM service before registering the PnP bus.
+static void cleanup_legacy_service(void) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    SC_HANDLE svc;
+    SERVICE_STATUS ss;
+
+    if (!scm)
         return;
 
-    cmd = 3;    // MemoryFlushModifiedList
-    fn(80, &cmd, sizeof(cmd));   // SystemMemoryListInformation
-    cmd = 4;    // MemoryPurgeStandbyList
-    fn(80, &cmd, sizeof(cmd));
-}
-
-static bool same_file_contents(const WCHAR* a, const WCHAR* b) {
-    HANDLE ha = CreateFileW(a, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-    HANDLE hb = CreateFileW(b, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-    static char ba[65536], bb[65536];
-    bool same = ha != INVALID_HANDLE_VALUE && hb != INVALID_HANDLE_VALUE;
-
-    while (same) {
-        DWORD na = 0, nb = 0;
-        if (!ReadFile(ha, ba, sizeof(ba), &na, NULL) || !ReadFile(hb, bb, sizeof(bb), &nb, NULL) || na != nb ||
-            memcmp(ba, bb, na))
-            same = false;
-        else if (na == 0)
-            break;
-    }
-    if (ha != INVALID_HANDLE_VALUE)
-        CloseHandle(ha);
-    if (hb != INVALID_HANDLE_VALUE)
-        CloseHandle(hb);
-    return same;
-}
-
-/* Stops a running WinLUKS so that its image can be replaced: true if it is stopped (or
- * wasn't running). It refuses while volumes are open, and a closed volume that something
- * still references keeps the image loaded (stop pending) until the next restart. */
-static bool stop_running_driver(void) {
-    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc = NULL;
-    SERVICE_STATUS ss;
-    bool stopped = true;
-
-    if (scm)
-        svc = OpenServiceW(scm, WINLUKS_SERVICE_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS);
-    if (svc && QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED) {
-        if (!ControlService(svc, SERVICE_CONTROL_STOP, &ss) && GetLastError() != ERROR_SERVICE_NOT_ACTIVE)
-            stopped = false;
-        else {
-            stopped = false;
-            for (int i = 0; i < 150; i++) {
-                if (!QueryServiceStatus(svc, &ss) || ss.dwCurrentState == SERVICE_STOPPED) {
-                    stopped = true;
+    svc = OpenServiceW(scm, WINLUKS_SERVICE_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+    if (svc) {
+        if (ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
+            for (int i = 0; i < 50; i++) {
+                if (!QueryServiceStatus(svc, &ss) || ss.dwCurrentState == SERVICE_STOPPED)
                     break;
-                }
-                if (i == 50)
-                    release_cached_pages();
                 Sleep(100);
             }
         }
-    }
-    if (svc)
+        DeleteService(svc);
         CloseServiceHandle(svc);
-    if (scm)
-        CloseServiceHandle(scm);
-    return stopped;
-}
-
-/* Copies the driver into System32\drivers and registers the service. A different driver that
- * is still loaded is stopped first; if its image can't go (volumes open, or a closed volume
- * still referenced), it is renamed (a loaded image can be renamed, not overwritten) and
- * deleted at the next restart, and the new one is put in its place: then the result is
- * ERROR_SUCCESS_REBOOT_REQUIRED, the new driver loading at the next restart. */
-DWORD wl_service_install(const WCHAR* sys_path) {
-    WCHAR dest[MAX_PATH], old[MAX_PATH + 64];
-    SC_HANDLE scm, svc;
-    DWORD err = ERROR_SUCCESS;
-    bool reboot = false;
-
-    if (!GetSystemDirectoryW(dest, MAX_PATH - 32))
-        return GetLastError();
-
-    wcscat(dest, L"\\drivers\\winluks.sys");
-
-    if (_wcsicmp(dest, sys_path) && !same_file_contents(sys_path, dest)) {
-        if (GetFileAttributesW(dest) != INVALID_FILE_ATTRIBUTES)
-            stop_running_driver();
-        if (!CopyFileW(sys_path, dest, FALSE)) {
-            err = GetLastError();
-            if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED && err != ERROR_USER_MAPPED_FILE)
-                return err;
-            swprintf(old, sizeof(old) / sizeof(old[0]), L"%ls.old-%08lx", dest, GetTickCount());
-            if (!MoveFileExW(dest, old, MOVEFILE_REPLACE_EXISTING))
-                return err;
-            MoveFileExW(old, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
-            if (!CopyFileW(sys_path, dest, FALSE)) {
-                err = GetLastError();
-                MoveFileExW(old, dest, 0);  /* put the old one back */
-                return err;
-            }
-            err = ERROR_SUCCESS;
-            reboot = true;
-        }
     }
-
-    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
-    if (!scm)
-        return GetLastError();
-
-    svc = CreateServiceW(scm, WINLUKS_SERVICE_NAME, L"WinLUKS block-level LUKS decryption", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
-                         SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"System32\\drivers\\winluks.sys", NULL, NULL, NULL, NULL, NULL);
-    if (!svc) {
-        err = GetLastError();
-
-        if (err == ERROR_SERVICE_EXISTS) {
-            svc = OpenServiceW(scm, WINLUKS_SERVICE_NAME, SERVICE_CHANGE_CONFIG);
-            if (svc) {
-                if (ChangeServiceConfigW(svc, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-                                         L"System32\\drivers\\winluks.sys", NULL, NULL, NULL, NULL, NULL, NULL))
-                    err = ERROR_SUCCESS;
-                else
-                    err = GetLastError();
-            } else
-                err = GetLastError();
-        }
-    }
-
-    if (svc)
-        CloseServiceHandle(svc);
     CloseServiceHandle(scm);
-
-    return err == ERROR_SUCCESS && reboot ? ERROR_SUCCESS_REBOOT_REQUIRED : err;
 }
 
-DWORD wl_service_uninstall(void) {
-    SC_HANDLE scm, svc;
-    SERVICE_STATUS ss;
+static DWORD create_bus_devnode(void) {
+    HDEVINFO hdev;
+    SP_DEVINFO_DATA did;
+    static const WCHAR hwid[] = L"ROOT\\WINLUKS\0";
     DWORD err = ERROR_SUCCESS;
-    WCHAR path[MAX_PATH];
-    int i;
 
-    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!scm)
+    hdev = SetupDiCreateDeviceInfoList(&GUID_DEVCLASS_SYSTEM, NULL);
+    if (hdev == INVALID_HANDLE_VALUE)
         return GetLastError();
 
-    svc = OpenServiceW(scm, WINLUKS_SERVICE_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
-    if (!svc) {
+    did.cbSize = sizeof(did);
+    if (!SetupDiCreateDeviceInfoW(hdev, L"WINLUKS", &GUID_DEVCLASS_SYSTEM, L"WinLUKS Virtual Volume Bus", NULL,
+                                  DICD_GENERATE_ID, &did)) {
         err = GetLastError();
-        CloseServiceHandle(scm);
+        SetupDiDestroyDeviceInfoList(hdev);
         return err;
     }
 
-    if (!ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
+    if (!SetupDiSetDeviceRegistryPropertyW(hdev, &did, SPDRP_HARDWAREID, (const BYTE*)hwid, sizeof(hwid)) ||
+        !SetupDiCallClassInstaller(DIF_REGISTERDEVICE, hdev, &did)) {
         err = GetLastError();
-
-        if (err != ERROR_SERVICE_NOT_ACTIVE) {
-            // the driver refuses to unload while volumes are open
-            CloseServiceHandle(svc);
-            CloseServiceHandle(scm);
-            return err;
-        }
-
-        err = ERROR_SUCCESS;
     }
 
-    for (i = 0; i < 150; i++) {
-        if (!QueryServiceStatus(svc, &ss) || ss.dwCurrentState == SERVICE_STOPPED)
-            break;
-        if (i == 50)
-            release_cached_pages();
-        Sleep(100);
-    }
-
-    if (!DeleteService(svc))
-        err = GetLastError();
-    else if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED)
-        err = ERROR_SUCCESS_REBOOT_REQUIRED;     // removed, but the image stays loaded for now
-
-    CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-
-    if ((err == ERROR_SUCCESS || err == ERROR_SUCCESS_REBOOT_REQUIRED) && GetSystemDirectoryW(path, MAX_PATH - 32)) {
-        wcscat(path, L"\\drivers\\winluks.sys");
-        DeleteFileW(path);
-    }
-
+    SetupDiDestroyDeviceInfoList(hdev);
     return err;
 }
 
+static void uninstall_oem_infs(void) {
+    WCHAR win_inf[MAX_PATH], pattern[MAX_PATH], full[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE hf;
+
+    if (!GetWindowsDirectoryW(win_inf, MAX_PATH - 32))
+        return;
+    wcscat(win_inf, L"\\INF");
+    _snwprintf(pattern, MAX_PATH, L"%ls\\oem*.inf", win_inf);
+    pattern[MAX_PATH - 1] = 0;
+
+    hf = FindFirstFileW(pattern, &fd);
+    if (hf == INVALID_HANDLE_VALUE)
+        return;
+
+    do {
+        _snwprintf(full, MAX_PATH, L"%ls\\%ls", win_inf, fd.cFileName);
+        full[MAX_PATH - 1] = 0;
+
+        // Check if this OEM INF mentions ROOT\WINLUKS
+        FILE* fp = _wfopen(full, L"rb");
+        if (fp) {
+            char chunk[4096];
+            size_t got = fread(chunk, 1, sizeof(chunk) - 1, fp);
+            fclose(fp);
+            chunk[got] = 0;
+            if (strstr(chunk, "ROOT\\WINLUKS") || strstr(chunk, "root\\winluks"))
+                SetupUninstallOEMInfW(fd.cFileName, SUOI_FORCEDELETE, NULL);
+        }
+    } while (FindNextFileW(hf, &fd));
+
+    FindClose(hf);
+}
+
+/* Installs or updates the root-enumerated WinLUKS PnP bus driver (ROOT\WINLUKS).
+ * `path` may point to winluks.inf or winluks.sys (sibling winluks.inf is resolved). */
+DWORD wl_service_install(const WCHAR* path) {
+    WCHAR inf_path[MAX_PATH];
+    BOOL reboot = FALSE;
+    DWORD err;
+    size_t len;
+
+    wcsncpy(inf_path, path, MAX_PATH - 1);
+    inf_path[MAX_PATH - 1] = 0;
+    len = wcslen(inf_path);
+    if (len >= 4 && !_wcsicmp(inf_path + len - 4, L".sys")) {
+        wcscpy(inf_path + len - 4, L".inf");
+    }
+
+    if (GetFileAttributesW(inf_path) == INVALID_FILE_ATTRIBUTES)
+        return ERROR_FILE_NOT_FOUND;
+
+    trust_sibling_cert(inf_path);
+
+    bool disabled = false;
+    bool need_enable = false;
+    bool existed = has_bus_devnode(&disabled);
+    if (!existed) {
+        // Migrating from a pre-PnP legacy service if present
+        if (wl_service_state() != 0)
+            cleanup_legacy_service();
+
+        err = create_bus_devnode();
+        if (err != ERROR_SUCCESS)
+            return err;
+    } else {
+        // Upgrade path: if no containers are open, stop the running driver and clear stale
+        // DriverStore OEM INFs so UpdateDriverForPlugAndPlayDevicesW always installs the
+        // new winluks.sys binary even when DriverVer is unchanged.
+        bool busy = false;
+        HANDLE ctl = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (ctl != INVALID_HANDLE_VALUE) {
+            winluks_version_reply vr;
+            busy = (wl_driver_version(ctl, &vr) == ERROR_SUCCESS && vr.num_volumes > 0);
+            CloseHandle(ctl);
+        }
+
+        if (!busy) {
+            if (!disabled) {
+                set_bus_devnode_enabled(false);
+                for (int i = 0; i < 40; i++) {
+                    DWORD st = wl_service_state();
+                    if (st == 0 || st == SERVICE_STOPPED)
+                        break;
+                    Sleep(125);
+                }
+            }
+            uninstall_oem_infs();
+            WCHAR sys_path[MAX_PATH];
+            if (GetSystemDirectoryW(sys_path, MAX_PATH - 32)) {
+                wcscat(sys_path, L"\\drivers\\winluks.sys");
+                DeleteFileW(sys_path);
+            }
+            need_enable = true;
+        } else if (disabled) {
+            need_enable = true;
+        }
+    }
+
+    if (!UpdateDriverForPlugAndPlayDevicesW(NULL, WINLUKS_HWID, inf_path,
+                                             INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE, &reboot)) {
+        err = GetLastError();
+        if (need_enable)
+            set_bus_devnode_enabled(true);
+        return err;
+    }
+
+    if (need_enable)
+        set_bus_devnode_enabled(true);
+
+    if (reboot)
+        return ERROR_SUCCESS_REBOOT_REQUIRED;
+
+    // Wait briefly for the Bus FDO's START_DEVICE to expose \\.\WinLuks
+    for (int i = 0; i < 40; i++) {
+        HANDLE ctl = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (ctl != INVALID_HANDLE_VALUE) {
+            CloseHandle(ctl);
+            break;
+        }
+        Sleep(250);
+    }
+
+    return ERROR_SUCCESS;
+}
+
+DWORD wl_service_uninstall(void) {
+    HDEVINFO hdev;
+    SP_DEVINFO_DATA did;
+    bool found = false;
+    bool reboot = false;
+    HANDLE ctl;
+    DWORD err = ERROR_SUCCESS;
+
+    // Refuse cleanly if any container is currently open (exit code 4)
+    ctl = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (ctl != INVALID_HANDLE_VALUE) {
+        winluks_version_reply vr;
+        bool busy = (wl_driver_version(ctl, &vr) == ERROR_SUCCESS && vr.num_volumes > 0);
+        CloseHandle(ctl);
+        if (busy)
+            return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+    }
+
+    hdev = SetupDiGetClassDevsW(&GUID_DEVCLASS_SYSTEM, L"ROOT", NULL, 0);
+    if (hdev != INVALID_HANDLE_VALUE) {
+        did.cbSize = sizeof(did);
+        for (DWORD idx = 0; SetupDiEnumDeviceInfo(hdev, idx, &did); idx++) {
+            WCHAR hwids[256];
+            memset(hwids, 0, sizeof(hwids));
+            if (SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_HARDWAREID, NULL, (PBYTE)hwids,
+                                                  sizeof(hwids) - 2 * sizeof(WCHAR), NULL) &&
+                hwid_matches(hwids, WINLUKS_HWID)) {
+                found = true;
+                if (!SetupDiCallClassInstaller(DIF_REMOVE, hdev, &did)) {
+                    err = GetLastError();
+                    SetupDiDestroyDeviceInfoList(hdev);
+                    return err;
+                }
+                SP_DEVINSTALL_PARAMS_W dip;
+                dip.cbSize = sizeof(dip);
+                if (SetupDiGetDeviceInstallParamsW(hdev, &did, &dip) &&
+                    (dip.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART)))
+                    reboot = true;
+            }
+        }
+        SetupDiDestroyDeviceInfoList(hdev);
+    }
+
+    if (!found && wl_service_state() == 0)
+        return ERROR_SERVICE_DOES_NOT_EXIST;
+
+    uninstall_oem_infs();
+    cleanup_legacy_service();
+
+    {
+        WCHAR path[MAX_PATH];
+        if (GetSystemDirectoryW(path, MAX_PATH - 32)) {
+            wcscat(path, L"\\drivers\\winluks.sys");
+            if (!DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND)
+                MoveFileExW(path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+
+    return reboot ? ERROR_SUCCESS_REBOOT_REQUIRED : ERROR_SUCCESS;
+}

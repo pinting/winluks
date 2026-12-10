@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* winluks.sys internals. */
+/* winluks.sys internals: WDM PnP root-enumerated bus driver with child volume PDOs. */
 
 #pragma once
 
@@ -18,13 +18,22 @@
 #include "luks_crypto.h"
 
 #define WINLUKS_VERSION_MAJOR   0
-#define WINLUKS_VERSION_MINOR   1
+#define WINLUKS_VERSION_MINOR   2
 #define WINLUKS_VERSION_PATCH   0
 
 #define WL_TAG                  0x6b756c57  // "Wluk"
 
-#define WL_TYPE_CONTROL         0x4c43574c  // "LWCL"
-#define WL_TYPE_VOLUME          0x4f56574c  // "LWVO"
+#define WL_TYPE_BUS_FDO         0x30464257  // "WBF0"
+#define WL_TYPE_VOLUME_PDO      0x30505657  // "WVP0"
+
+// PnP device states (WDM state machine for both Bus FDO and Child Volume PDOs)
+#define WL_PNP_NOT_STARTED      0
+#define WL_PNP_STARTED          1
+#define WL_PNP_STOP_PENDING     2
+#define WL_PNP_STOPPED          3
+#define WL_PNP_REMOVE_PENDING   4
+#define WL_PNP_SURPRISE_REMOVED 5
+#define WL_PNP_DELETED          6
 
 #define WL_MAX_WORKERS          8
 #define WL_SLOTS                2           // write pipelining depth per worker
@@ -74,18 +83,29 @@ extern POBJECT_TYPE* __imp_PsThreadType;
 #define WL_DEVICE_TYPE (*__imp_IoDeviceObjectType)
 #define WL_THREAD_TYPE (*__imp_PsThreadType)
 
+#ifndef IOCTL_VOLUME_SUPPORTS_ONLINE_OFFLINE
+#define IOCTL_VOLUME_SUPPORTS_ONLINE_OFFLINE CTL_CODE(IOCTL_VOLUME_BASE, 1, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
+#ifndef IOCTL_VOLUME_IS_PARTITION
+#define IOCTL_VOLUME_IS_PARTITION            CTL_CODE(IOCTL_VOLUME_BASE, 10, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
 #ifndef IOCTL_VOLUME_IS_DYNAMIC
-#define IOCTL_VOLUME_IS_DYNAMIC     CTL_CODE(IOCTL_VOLUME_BASE, 18, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VOLUME_IS_DYNAMIC              CTL_CODE(IOCTL_VOLUME_BASE, 18, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
+#ifndef IOCTL_VOLUME_PREPARE_FOR_CRITICAL_IO
+#define IOCTL_VOLUME_PREPARE_FOR_CRITICAL_IO CTL_CODE(IOCTL_VOLUME_BASE, 19, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #endif
 #ifndef IOCTL_VOLUME_POST_ONLINE
-#define IOCTL_VOLUME_POST_ONLINE    CTL_CODE(IOCTL_VOLUME_BASE, 25, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_VOLUME_POST_ONLINE             CTL_CODE(IOCTL_VOLUME_BASE, 25, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #endif
 
 void wl_log(const char* fmt, ...);
 #define LOG(fmt, ...) wl_log("%s: " fmt, __func__, ##__VA_ARGS__)
 
+typedef struct _wl_bus_fdo wl_bus_fdo;
 typedef struct _wl_worker wl_worker;
 typedef struct _wl_split wl_split;
+typedef struct _wl_volume wl_volume;
 
 typedef struct {
     uint8_t* buf;               // WL_CHUNK bytes, non-paged
@@ -99,8 +119,6 @@ typedef struct {
     ULONG length;
     wl_split* split;            // the I/O in flight carries part of this split write (io.c)
 } wl_slot;
-
-typedef struct _wl_volume wl_volume;
 
 typedef struct _wl_fast_slot {
     LIST_ENTRY link;
@@ -135,28 +153,60 @@ struct _wl_worker {
     wl_slot slot[WL_SLOTS];
 };
 
+// Root-enumerated PnP Bus FDO (ROOT\WINLUKS), also serving control IOCTLs (\Device\WinLuks).
+struct _wl_bus_fdo {
+    ULONG type;                 // WL_TYPE_BUS_FDO
+    PDEVICE_OBJECT self;
+    PDEVICE_OBJECT pdo;         // root enumerator's PDO
+    PDEVICE_OBJECT lower_dev;   // IoAttachDeviceToDeviceStack(self, pdo)
+    IO_REMOVE_LOCK remove_lock;
+    volatile LONG pnp_state;    // WL_PNP_*
+    LONG prev_pnp_state;
+    SYSTEM_POWER_STATE sys_power;
+    DEVICE_POWER_STATE dev_power;
+    bool symlink_created;
+    bool shutdown_registered;
+};
+
+// Child PnP Volume PDO (\Device\WinLuksVolume<N>), exposing GUID_DEVINTERFACE_VOLUME.
 struct _wl_volume {
-    ULONG type;                 // WL_TYPE_VOLUME
-    LIST_ENTRY list_entry;      // in wl_globals.volumes
-    PDEVICE_OBJECT devobj;
+    ULONG type;                 // WL_TYPE_VOLUME_PDO
+    wl_bus_fdo* bus;
+    LIST_ENTRY list_entry;      // in wl.volumes (active) or wl.dying_volumes (awaiting REMOVE_DEVICE)
+    PDEVICE_OBJECT devobj;      // self (child PDO)
     ULONG number;
     volatile LONG state;        // WINLUKS_STATE_*
-    LONG dead_refusals;         // diagnostics: requests refused after teardown (the first ones are logged)
+    volatile LONG pnp_state;    // WL_PNP_*
+    LONG prev_pnp_state;
+    volatile LONG pnp_enumerated;    // 1 once BusRelations returned this PDO to PnP
+    volatile LONG reported_missing;  // 1 once omitted from BusRelations (PnP will remove it)
+    volatile LONG pnp_removed;       // 1 once REMOVE_DEVICE deleted/retired this PDO
+    volatile LONG in_pnp_query_remove; // 1 while pnp_callback is running FSCTL_LOCK_VOLUME on PnpDeviceEventThread
+    KEVENT start_event;         // signaled when START_DEVICE completes (or on removal)
+    KEVENT surprise_event;      // signaled when GUID_DEVINTERFACE_VOLUME is disabled
+    KEVENT remove_event;        // signaled when REMOVE_DEVICE finishes and deletes PDO
+    UNICODE_STRING iface_name;  // GUID_DEVINTERFACE_VOLUME symbolic link
+    bool iface_registered;
+    volatile LONG iface_enabled;
+    SYSTEM_POWER_STATE sys_power;
+    DEVICE_POWER_STATE dev_power;
+    WCHAR instance_id[16];      // decimal number, unique per PDO
+
+    LONG dead_refusals;         // diagnostics: requests refused after teardown
     LONG trims;                 // TRIM requests passed down
-    volatile LONG no_target_relation;  // don't name the underlying PDO as our target device (PnP-driven teardown)
-    LONG direct_opens;          // diagnostics: handles opened on the volume device itself (not through a file system)
-    volatile LONG data_opens;   // those of them with read or write access: a program using the raw volume (they
-                                // keep a close without --force and a safe removal from going ahead)
-    PVOID work;                 // preallocated work item for teardown from a PnP callback (volume.c)
-    EX_RUNDOWN_REF rundown;     // held by every IRP in flight
+    LONG direct_opens;          // diagnostics: handles opened on the volume device itself
+    volatile LONG data_opens;   // raw-volume opens with read/write access (veto close & safe removal)
+    PVOID work;                 // preallocated work item for teardown from a PnP callback
+    EX_RUNDOWN_REF rundown;     // held by every data/ioctl IRP in flight
     volatile LONG teardown_started;
+    volatile LONG resources_freed;
 
     // underlying device
     UNICODE_STRING lower_path;
     PFILE_OBJECT lower_fo;      // direct device open (no file system); referenced
     PDEVICE_OBJECT lower_dev;   // top of the lower stack (IoGetRelatedDeviceObject)
     PDEVICE_OBJECT lower_base;  // lower_fo->DeviceObject, for duplicate detection
-    HANDLE lock_handle;         // locked RAW volume handle (exclusivity), or NULL
+    HANDLE lock_handle;         // exclusive share-0 handle on underlying device, or NULL
     PVOID pnp_notify;
     uint64_t lower_length;
     ULONG lower_sector_size;
@@ -212,26 +262,20 @@ struct _wl_volume {
 };
 
 typedef struct {
-    ULONG type;                 // WL_TYPE_CONTROL
-} wl_control_ext;
-
-typedef struct {
     PDRIVER_OBJECT drvobj;
-    PDEVICE_OBJECT ctldev;
-    ERESOURCE lock;             // protects volumes / num_volumes
-    LIST_ENTRY volumes;
+    wl_bus_fdo* bus;            // singleton root bus FDO, protected by lock
+    ERESOURCE lock;             // protects volumes, dying_volumes, num_volumes, bus
+    LIST_ENTRY volumes;         // active/closing volumes
+    LIST_ENTRY dying_volumes;   // volumes removed from BusRelations awaiting REMOVE_DEVICE
     ULONG num_volumes;
-    volatile LONG next_number;  // last volume number given out this boot (see boot_state in main.c)
-    HANDLE state_key;           // volatile registry key keeping next_number across driver loads
-    EX_RUNDOWN_REF ctl_rundown; // held by control IOCTLs in progress
+    volatile LONG next_number;  // monotonically increasing within this driver load
     bool hw_aes;
     LONG selftest;              // WL_SELFTEST_*; written under selftest_lock
     FAST_MUTEX selftest_lock;
     volatile LONG shutting_down;
-    volatile LONG leaving_s0;    // between PO_CB_SYSTEM_STATE_LOCK FALSE and TRUE (power.c)
-    volatile LONG power_closes;  // volumes closed before a power transition since the driver loaded
+    volatile LONG leaving_s0;    // blocks new opens during S4/hybrid-shutdown transition
+    volatile LONG power_closes;  // volumes closed before a power transition since load
     UNICODE_STRING link_name;
-    PDRIVER_UNLOAD unload;
 } wl_globals;
 
 // crypto self-test outcome: until it has run (it needs memory), opens retry it; a failure is final
@@ -243,26 +287,42 @@ extern wl_globals wl;
 
 // main.c
 NTSTATUS wl_complete(PIRP Irp, NTSTATUS Status, ULONG_PTR information);
-void wl_update_unload(void);
 NTSTATUS wl_ensure_selftest(void);
+NTSTATUS wl_bus_control_dispatch(wl_bus_fdo* bus, PIRP Irp);
+void wl_lock_list_exclusive(void);
+void wl_lock_list_shared(void);
+void wl_unlock_list(void);
+
+// pnp.c
+DRIVER_ADD_DEVICE wl_add_device;
+NTSTATUS wl_bus_pnp(wl_bus_fdo* bus, PIRP Irp);
+NTSTATUS wl_bus_power(wl_bus_fdo* bus, PIRP Irp);
+NTSTATUS wl_bus_wmi(wl_bus_fdo* bus, PIRP Irp);
+NTSTATUS wl_pdo_pnp(wl_volume* vol, PIRP Irp);
+NTSTATUS wl_pdo_power(wl_volume* vol, PIRP Irp);
+NTSTATUS wl_pdo_wmi(wl_volume* vol, PIRP Irp);
+void wl_pdo_disable_interface(wl_volume* vol);
 
 // power.c
 NTSTATUS wl_power_init(void);
 void wl_power_uninit(void);
 bool wl_hibernation_possible(void);
 bool wl_fast_startup_on(void);
+void wl_power_close_volumes(const char* reason);
 
 // volume.c
-NTSTATUS wl_ioctl_open(PIRP Irp);
+NTSTATUS wl_ioctl_open(wl_bus_fdo* bus, PIRP Irp);
 ULONG wl_count_volumes(void);
+bool wl_has_any_volumes(void);
 NTSTATUS wl_ioctl_close(PIRP Irp);
 NTSTATUS wl_ioctl_list(PIRP Irp);
 NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_callback);
+void wl_free_volume_resources(wl_volume* vol);
 void wl_close_all(bool force);
 void wl_flush_all_lower(void);
 NTSTATUS wl_lower_ioctl(wl_volume* vol, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen, ULONG_PTR* ret_len);
 NTSTATUS wl_lower_sync_io(wl_volume* vol, UCHAR major, uint64_t offset, ULONG length, PMDL mdl, PIRP irp, UCHAR sl_flags);
-void wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only);
+NTSTATUS wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only);
 
 // io.c
 NTSTATUS wl_start_workers(wl_volume* vol);

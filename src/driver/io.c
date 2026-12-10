@@ -91,22 +91,12 @@ static void log_dead(wl_volume* vol, const char* what, ULONG code) {
         LOG("volume %lu: refused after teardown: %s %08lx\n", vol->number, what, code);
 }
 
-/* The status for a request to a torn-down volume. After the underlying device went away
- * the volume behaves like a drive whose medium was removed: DO_VERIFY_VOLUME is set and
- * requests fail with STATUS_VERIFY_REQUIRED, so the mounted file system verifies the
- * volume, fails to (its reads, sent with SL_OVERRIDE_VERIFY_VOLUME, get
- * STATUS_NO_SUCH_DEVICE) and marks it dismounted. Otherwise NTFS keeps the volume mounted
- * forever: its dismount aborts on the first failed log write, and as a non-PnP device we
- * can't send it the removal notifications a disk volume gets. */
+/* The status for a request to a torn-down volume. Because WinLUKS child volumes are real
+ * PnP PDOs, surprise removal notifies mounted file systems natively via IRP_MN_SURPRISE_REMOVAL
+ * without needing DO_VERIFY_VOLUME spoofing. */
 static NTSTATUS dead_status(wl_volume* vol, PIRP Irp) {
-    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-
-    if ((vol->devobj->Flags & DO_VERIFY_VOLUME) && !(IrpSp->Flags & SL_OVERRIDE_VERIFY_VOLUME)) {
-        if (Irp->Tail.Overlay.Thread)
-            IoSetHardErrorOrVerifyDevice(Irp, vol->devobj);
-        return STATUS_VERIFY_REQUIRED;
-    }
-
+    UNUSED(vol);
+    UNUSED(Irp);
     return STATUS_NO_SUCH_DEVICE;
 }
 
@@ -239,8 +229,12 @@ static void slot_submit(wl_volume* vol, wl_slot* s, UCHAR major, uint64_t offset
 
     if (dev->StackSize > Irp->StackCount) {
         // the lower stack grew after we allocated our IRPs (very unusual)
+        wl_split* sp = s->split;
+        s->split = NULL;
         s->iosb.Status = STATUS_INVALID_DEVICE_STATE;
         s->iosb.Information = 0;
+        if (sp)
+            split_account(sp, STATUS_INVALID_DEVICE_STATE, length);
         KeSetEvent(&s->done, IO_NO_INCREMENT, false);
         return;
     }
@@ -461,8 +455,6 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
     NTSTATUS Status;
     ULONG_PTR info = 0;
 
-    idle_slots(vol, w);
-
     if (work == WORK_READ_DECRYPT) {
         uint8_t* buf = map_irp_buffer(Irp);
         ULONG length = IrpSp->Parameters.Read.Length;
@@ -482,14 +474,17 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
         forward_read(vol, Irp);
         return;     // read_done finishes it
     } else if (work == WORK_WRITE || work == WORK_FAST_WRITE) {
+        idle_slots(vol, w);
         Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_write(vol, w, Irp);
         if (NT_SUCCESS(Status))
             info = IrpSp->Parameters.Write.Length;
     } else if (work == WORK_READ_FALLBACK || work == WORK_FORWARD_READ) {
+        idle_slots(vol, w);
         Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_read_fallback(vol, w, Irp);
         if (NT_SUCCESS(Status))
             info = IrpSp->Parameters.Read.Length;
     } else if (work == WORK_FLUSH_FALLBACK) {
+        idle_slots(vol, w);
         if (vol->state == WINLUKS_STATE_DEAD)
             Status = dead_status(vol, Irp);
         else {
@@ -918,8 +913,8 @@ static NTSTATUS __stdcall flush_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOI
 }
 
 static bool can_forward(wl_volume* vol, PIRP Irp) {
-    // our stack location plus every location the lower stack needs
-    return Irp->CurrentLocation > vol->lower_dev->StackSize;
+    // our stack location plus every location the lower stack needs, and matching DO_DIRECT_IO
+    return (vol->lower_dev->Flags & DO_DIRECT_IO) != 0 && Irp->CurrentLocation > vol->lower_dev->StackSize;
 }
 
 // sends a read (pending, checked, with a spare stack location) down; read_done decrypts it
@@ -1005,6 +1000,11 @@ static NTSTATUS volume_flush(wl_volume* vol, PIRP Irp) {
 
     if (!ExAcquireRundownProtection(&vol->rundown))
         return wl_complete(Irp, dead_status(vol, Irp), 0);
+
+    if (vol->state == WINLUKS_STATE_DEAD) {
+        ExReleaseRundownProtection(&vol->rundown);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
+    }
 
     IoMarkIrpPending(Irp);
 
@@ -1145,8 +1145,14 @@ static NTSTATUS ioctl_query_property(wl_volume* vol, PIRP Irp) {
             DEVICE_SEEK_PENALTY_DESCRIPTOR* d = out;
             needed = sizeof(DEVICE_SEEK_PENALTY_DESCRIPTOR);
 
-            if (outlen < needed)
+            if (outlen < sizeof(STORAGE_DESCRIPTOR_HEADER))
                 return wl_complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
+
+            if (outlen < needed) {
+                d->Version = needed;
+                d->Size = needed;
+                return wl_complete(Irp, STATUS_SUCCESS, sizeof(STORAGE_DESCRIPTOR_HEADER));
+            }
 
             RtlZeroMemory(d, needed);
             d->Version = needed;
@@ -1160,8 +1166,14 @@ static NTSTATUS ioctl_query_property(wl_volume* vol, PIRP Irp) {
             DEVICE_TRIM_DESCRIPTOR* d = out;
             needed = sizeof(DEVICE_TRIM_DESCRIPTOR);
 
-            if (outlen < needed)
+            if (outlen < sizeof(STORAGE_DESCRIPTOR_HEADER))
                 return wl_complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
+
+            if (outlen < needed) {
+                d->Version = needed;
+                d->Size = needed;
+                return wl_complete(Irp, STATUS_SUCCESS, sizeof(STORAGE_DESCRIPTOR_HEADER));
+            }
 
             RtlZeroMemory(d, needed);
             d->Version = needed;
@@ -1274,6 +1286,12 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     out->DataSetRangesLength = m * sizeof(DEVICE_DATA_SET_RANGE);
 
     if (!ExAcquireRundownProtection(&vol->rundown)) {
+        ExFreePoolWithTag(out, WL_TAG);
+        return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
+    }
+
+    if (vol->state == WINLUKS_STATE_DEAD) {
+        ExReleaseRundownProtection(&vol->rundown);
         ExFreePoolWithTag(out, WL_TAG);
         return wl_complete(Irp, STATUS_NO_SUCH_DEVICE, 0);
     }
@@ -1489,6 +1507,9 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
         case IOCTL_VOLUME_OFFLINE:
         case IOCTL_VOLUME_POST_ONLINE:
         case IOCTL_VOLUME_IS_IO_CAPABLE:
+        case IOCTL_VOLUME_SUPPORTS_ONLINE_OFFLINE:
+        case IOCTL_VOLUME_IS_PARTITION:
+        case IOCTL_VOLUME_PREPARE_FOR_CRITICAL_IO:
             return wl_complete(Irp, STATUS_SUCCESS, 0);
 
         case IOCTL_VOLUME_IS_OFFLINE:
@@ -1518,110 +1539,61 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
 }
 
 /* ------------------------------------------------------------------------
- * Dispatch
+ * Dispatch (Child Volume PDO)
  * ------------------------------------------------------------------------ */
 
-/* IRP_MN_QUERY_DEVICE_RELATIONS / TargetDeviceRelation (IoGetRelatedTargetDevice): we're not
- * a PnP device, so we name the underlying device's PDO. Handle-based device notifications
- * (RegisterDeviceNotification on a handle to a file on our volume, as Explorer does) and
- * the file system's volume events (FsRtlNotifyVolumeEvent: lock, dismount, ...) go there:
- * Explorer lets go of the drive when it's locked for closing or the disk is removed. */
-static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
-    PDEVICE_OBJECT top;
-    PIRP Irp2;
-    PIO_STACK_LOCATION sp;
-    KEVENT event;
-    IO_STATUS_BLOCK iosb;
-    NTSTATUS Status;
-
-    if (vol->state == WINLUKS_STATE_DEAD || vol->no_target_relation || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !ExAcquireRundownProtection(&vol->rundown)) {
-        Status = Irp->IoStatus.Status;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return Status;
-    }
-
-    top = IoGetAttachedDeviceReference(vol->lower_base);
-
-    KeInitializeEvent(&event, NotificationEvent, false);
-    Irp2 = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, top, NULL, 0, NULL, &event, &iosb);
-    if (Irp2) {
-        Irp2->IoStatus.Status = STATUS_NOT_SUPPORTED;
-        Irp2->IoStatus.Information = 0;
-        sp = IoGetNextIrpStackLocation(Irp2);
-        sp->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
-        sp->Parameters.QueryDeviceRelations.Type = TargetDeviceRelation;
-        sp->FileObject = vol->lower_fo;
-
-        Status = IoCallDriver(top, Irp2);
-        if (Status == STATUS_PENDING) {
-            KeWaitForSingleObject(&event, Executive, KernelMode, false, NULL);
-            Status = iosb.Status;
-        }
-    } else
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-
-    ObDereferenceObject(top);
-    ExReleaseRundownProtection(&vol->rundown);
-
-    // the relations (a referenced PDO) become the caller's
-    if (NT_SUCCESS(Status) && iosb.Information) {
-        Irp->IoStatus.Information = iosb.Information;
-        return wl_complete(Irp, STATUS_SUCCESS, iosb.Information);
-    }
-
-    Status = Irp->IoStatus.Status;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return Status;
-}
-
 // what makes a direct open a program using the raw volume
-#define DATA_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)
-#define WL_DATA_OPEN 0x574c4430   // FsContext2 of such a file object
+#define DATA_ACCESS    (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL)
+#define WL_DIRECT_OPEN 0x574c4431   // FsContext2 of a direct volume open (non-data)
+#define WL_DATA_OPEN   0x574c4430   // FsContext2 of a direct raw-volume data open
 
 NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
     switch (IrpSp->MajorFunction) {
         case IRP_MJ_CREATE: {
-            /* Allowed in every state: during teardown the mount manager must still be able to
-             * open us (a direct device open) to find our mount points. Nothing can mount any
-             * more (VPB_LOCKED), and reads and writes fail once we aren't active. */
             LONG n;
             PIO_SECURITY_CONTEXT sc = IrpSp->Parameters.Create.SecurityContext;
+            ACCESS_MASK granted = 0;
 
-            /* Only the volume itself can be opened here. A name (or an open relative to a
-             * direct handle) belongs to a mounted file system; one that reaches us bypassed it
-             * (no file system mounted, e.g. during teardown), and must not get anywhere. */
             if (IrpSp->FileObject && (IrpSp->FileObject->FileName.Length > 0 || IrpSp->FileObject->RelatedFileObject))
                 return wl_complete(Irp, STATUS_ACCESS_DENIED, 0);
 
+            if (sc) {
+                if (sc->AccessState && sc->AccessState->PreviouslyGrantedAccess)
+                    granted = sc->AccessState->PreviouslyGrantedAccess;
+                else
+                    granted = sc->DesiredAccess;
+            }
+
             n = InterlockedIncrement(&vol->direct_opens);
 
-            /* A program reading or writing the raw volume (Windows' own opens only ask for
-             * attributes): marked in the file object (ours: no file system owns it), counted
-             * until its cleanup. */
-            if (sc && IrpSp->FileObject && (sc->DesiredAccess & DATA_ACCESS)) {
-                IrpSp->FileObject->FsContext2 = (PVOID)WL_DATA_OPEN;
-                InterlockedIncrement(&vol->data_opens);
+            if (IrpSp->FileObject) {
+                if (granted & DATA_ACCESS) {
+                    IrpSp->FileObject->FsContext2 = (PVOID)WL_DATA_OPEN;
+                    InterlockedIncrement(&vol->data_opens);
+                } else {
+                    IrpSp->FileObject->FsContext2 = (PVOID)WL_DIRECT_OPEN;
+                }
             }
 
             if (vol->state != WINLUKS_STATE_ACTIVE && n <= 64)
                 LOG("volume %lu: direct open by process %Iu, access %08lx (%ld open)\n", vol->number, (ULONG_PTR)PsGetCurrentProcessId(),
-                    sc ? sc->DesiredAccess : 0, n);
+                    granted, n);
             return wl_complete(Irp, STATUS_SUCCESS, 0);
         }
 
         case IRP_MJ_CLEANUP: {
-            LONG n = InterlockedDecrement(&vol->direct_opens);
-
-            if (IrpSp->FileObject && IrpSp->FileObject->FsContext2 == (PVOID)WL_DATA_OPEN) {
+            PVOID tag = IrpSp->FileObject ? IrpSp->FileObject->FsContext2 : NULL;
+            if (tag == (PVOID)WL_DATA_OPEN || tag == (PVOID)WL_DIRECT_OPEN) {
+                LONG n = InterlockedDecrement(&vol->direct_opens);
                 IrpSp->FileObject->FsContext2 = NULL;
-                InterlockedDecrement(&vol->data_opens);
+                if (tag == (PVOID)WL_DATA_OPEN)
+                    InterlockedDecrement(&vol->data_opens);
+                if (vol->state != WINLUKS_STATE_ACTIVE && n < 64)
+                    LOG("volume %lu: direct handle closed by process %Iu (%ld open)\n", vol->number,
+                        (ULONG_PTR)PsGetCurrentProcessId(), n);
             }
-
-            if (vol->state != WINLUKS_STATE_ACTIVE && n < 64)
-                LOG("volume %lu: direct handle closed by process %Iu (%ld open)\n", vol->number, (ULONG_PTR)PsGetCurrentProcessId(), n);
             return wl_complete(Irp, STATUS_SUCCESS, 0);
         }
 
@@ -1639,41 +1611,13 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
             return volume_ioctl(vol, Irp);
 
         case IRP_MJ_PNP:
-            if (IrpSp->MinorFunction == IRP_MN_QUERY_DEVICE_RELATIONS &&
-                IrpSp->Parameters.QueryDeviceRelations.Type == TargetDeviceRelation)
-                return query_target_relation(vol, Irp);
+            return wl_pdo_pnp(vol, Irp);
 
-            if (IrpSp->MinorFunction == IRP_MN_DEVICE_USAGE_NOTIFICATION) {
-                DEVICE_USAGE_NOTIFICATION_TYPE t = IrpSp->Parameters.UsageNotification.Type;
+        case IRP_MJ_POWER:
+            return wl_pdo_power(vol, Irp);
 
-                if (IrpSp->Parameters.UsageNotification.InPath &&
-                    (t == DeviceUsageTypePaging || t == DeviceUsageTypeHibernation || t == DeviceUsageTypeDumpFile)) {
-                    LOG("volume %lu: refusing paging/hibernation/dump file (type %u)\n", vol->number, t);
-                    return wl_complete(Irp, STATUS_NOT_SUPPORTED, 0);
-                }
-
-                return wl_complete(Irp, STATUS_SUCCESS, 0);
-            }
-            {
-                NTSTATUS Status = Irp->IoStatus.Status;
-                IoCompleteRequest(Irp, IO_NO_INCREMENT);
-                return Status;
-            }
-
-        case IRP_MJ_POWER: {
-            NTSTATUS Status = Irp->IoStatus.Status;
-
-            PoStartNextPowerIrp(Irp);
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return Status;
-        }
-
-        case IRP_MJ_SYSTEM_CONTROL: {
-            NTSTATUS Status = Irp->IoStatus.Status;
-
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return Status;
-        }
+        case IRP_MJ_SYSTEM_CONTROL:
+            return wl_pdo_wmi(vol, Irp);
 
         default:
             return wl_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);

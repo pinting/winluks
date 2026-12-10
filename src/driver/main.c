@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Driver entry, control device, dispatch routing, log ring, unload and shutdown. */
+/* Driver entry, Bus FDO control dispatch, IRP routing, log ring, and unload. */
 
 #include "winluks.h"
 #include <stdarg.h>
@@ -19,14 +19,26 @@ DRIVER_INITIALIZE DriverEntry;
 static DRIVER_UNLOAD wl_unload;
 static DRIVER_DISPATCH wl_dispatch;
 
+void wl_lock_list_exclusive(void) {
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&wl.lock, TRUE);
+}
+
+void wl_lock_list_shared(void) {
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(&wl.lock, TRUE);
+}
+
+void wl_unlock_list(void) {
+    ExReleaseResourceLite(&wl.lock);
+    KeLeaveCriticalRegion();
+}
+
 void wl_log(const char* fmt, ...) {
     char line[320];
     va_list ap;
     int n, pre;
     KIRQL irql;
-    LARGE_INTEGER t;
-
-    KeQuerySystemTime(&t);
 
     // seconds.milliseconds since boot-ish: good enough to order events
     pre = 0;
@@ -115,12 +127,6 @@ NTSTATUS wl_complete(PIRP Irp, NTSTATUS Status, ULONG_PTR information) {
     return Status;
 }
 
-// DriverUnload is only offered while no volume exists, so "sc stop" can't pull a
-// live volume out from under a file system.
-void wl_update_unload(void) {
-    wl.drvobj->DriverUnload = (wl.num_volumes == 0 && !wl.shutting_down) ? wl.unload : NULL;
-}
-
 static NTSTATUS ioctl_version(PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     winluks_version_reply* r = Irp->AssociatedIrp.SystemBuffer;
@@ -135,7 +141,7 @@ static NTSTATUS ioctl_version(PIRP Irp) {
     r->selftest_ok = wl.selftest == WL_SELFTEST_PASSED;
     r->selftest_failed = wl.selftest == WL_SELFTEST_FAILED;
     r->power_closes = (uint32_t)wl.power_closes;
-    r->num_volumes = wl.num_volumes;
+    r->num_volumes = wl_count_volumes();
 
     return wl_complete(Irp, STATUS_SUCCESS, sizeof(winluks_version_reply));
 }
@@ -156,21 +162,46 @@ static bool have_manage_volume_privilege(PIRP Irp) {
     return SeSinglePrivilegeCheck(luid, Irp->RequestorMode);
 }
 
-static NTSTATUS control_dispatch(PIRP Irp) {
+NTSTATUS wl_bus_control_dispatch(wl_bus_fdo* bus, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status;
 
     switch (IrpSp->MajorFunction) {
+        case IRP_MJ_PNP:
+            return wl_bus_pnp(bus, Irp);
+
+        case IRP_MJ_POWER:
+            return wl_bus_power(bus, Irp);
+
+        case IRP_MJ_SYSTEM_CONTROL:
+            return wl_bus_wmi(bus, Irp);
+
         case IRP_MJ_CREATE:
+            Status = IoAcquireRemoveLock(&bus->remove_lock, Irp);
+            if (!NT_SUCCESS(Status))
+                return wl_complete(Irp, Status, 0);
+            if (bus->pnp_state != WL_PNP_STARTED) {
+                IoReleaseRemoveLock(&bus->remove_lock, Irp);
+                return wl_complete(Irp, STATUS_DEVICE_NOT_READY, 0);
+            }
+            IoReleaseRemoveLock(&bus->remove_lock, Irp);
+            return wl_complete(Irp, STATUS_SUCCESS, 0);
+
         case IRP_MJ_CLEANUP:
         case IRP_MJ_CLOSE:
             return wl_complete(Irp, STATUS_SUCCESS, 0);
 
         case IRP_MJ_SHUTDOWN:
-            // last-chance shutdown: the file systems have flushed through us by now
-            LOG("system shutdown: flushing lower devices\n");
             InterlockedExchange(&wl.shutting_down, 1);
-            wl_flush_all_lower();
+            if (wl_hibernation_possible()) {
+                // Fast Startup / hybrid shutdown: close and wipe every volume while filesystems
+                // and lower disks are still active, before Windows writes hiberfil.sys.
+                InterlockedExchange(&wl.leaving_s0, 1);
+                wl_power_close_volumes("shutdown");
+            } else {
+                LOG("system shutdown: flushing lower devices\n");
+                wl_flush_all_lower();
+            }
             return wl_complete(Irp, STATUS_SUCCESS, 0);
 
         case IRP_MJ_DEVICE_CONTROL:
@@ -180,8 +211,12 @@ static NTSTATUS control_dispatch(PIRP Irp) {
             return wl_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
 
-    if (!ExAcquireRundownProtection(&wl.ctl_rundown))
+    Status = IoAcquireRemoveLock(&bus->remove_lock, Irp);
+    if (!NT_SUCCESS(Status)) {
+        if (IrpSp->Parameters.DeviceIoControl.IoControlCode == (ULONG)IOCTL_WINLUKS_OPEN && Irp->AssociatedIrp.SystemBuffer)
+            RtlSecureZeroMemory(Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.DeviceIoControl.InputBufferLength);
         return wl_complete(Irp, STATUS_DEVICE_NOT_READY, 0);
+    }
 
     switch (IrpSp->Parameters.DeviceIoControl.IoControlCode) {
         case IOCTL_WINLUKS_VERSION:
@@ -198,14 +233,13 @@ static NTSTATUS control_dispatch(PIRP Irp) {
 
         case IOCTL_WINLUKS_OPEN:
             if (!have_manage_volume_privilege(Irp)) {
-                // the request holds a key: don't leave it in the system buffer
                 RtlSecureZeroMemory(Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.DeviceIoControl.InputBufferLength);
                 Status = wl_complete(Irp, STATUS_PRIVILEGE_NOT_HELD, 0);
             } else if (wl.shutting_down) {
                 RtlSecureZeroMemory(Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.DeviceIoControl.InputBufferLength);
                 Status = wl_complete(Irp, STATUS_SYSTEM_SHUTDOWN, 0);
             } else
-                Status = wl_ioctl_open(Irp);
+                Status = wl_ioctl_open(bus, Irp);
             break;
 
         case IOCTL_WINLUKS_CLOSE:
@@ -220,7 +254,7 @@ static NTSTATUS control_dispatch(PIRP Irp) {
             break;
     }
 
-    ExReleaseRundownProtection(&wl.ctl_rundown);
+    IoReleaseRemoveLock(&bus->remove_lock, Irp);
 
     return Status;
 }
@@ -229,66 +263,13 @@ _Function_class_(DRIVER_DISPATCH)
 static NTSTATUS __stdcall wl_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     ULONG type = DeviceObject->DeviceExtension ? *(ULONG*)DeviceObject->DeviceExtension : 0;
 
-    if (type == WL_TYPE_CONTROL)
-        return control_dispatch(Irp);
+    if (type == WL_TYPE_BUS_FDO)
+        return wl_bus_control_dispatch(DeviceObject->DeviceExtension, Irp);
 
-    if (type == WL_TYPE_VOLUME)
+    if (type == WL_TYPE_VOLUME_PDO)
         return wl_volume_dispatch(DeviceObject->DeviceExtension, Irp);
 
     return wl_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
-}
-
-/* Volume device names (\Device\WinLuksVolumeN) must not repeat within a boot, also across
- * an unload and a new load of the driver (an update): the mount manager has no removal
- * request for a volume that isn't a PnP device, so it keeps knowing a closed volume's name,
- * and takes a new volume arriving under that name for the old one. That volume then gets no
- * volume GUID name (\??\Volume{...}), and whatever needs one fails ("fsutil volume
- * dismount": "requires a local volume"). The last number given out is kept in a volatile
- * key under the service key, which Windows drops at the next restart. */
-#define WL_STATE_VALUE L"LastVolumeNumber"
-
-static void boot_state_open(PUNICODE_STRING RegistryPath) {
-    OBJECT_ATTRIBUTES oa;
-    UNICODE_STRING sub, value;
-    HANDLE svc;
-    NTSTATUS Status;
-    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
-    KEY_VALUE_PARTIAL_INFORMATION* kv = (KEY_VALUE_PARTIAL_INFORMATION*)buf;
-    ULONG len;
-
-    InitializeObjectAttributes(&oa, RegistryPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwOpenKey(&svc, KEY_CREATE_SUB_KEY, &oa);
-    if (!NT_SUCCESS(Status)) {
-        LOG("opening the service key: %08lx\n", Status);
-        return;
-    }
-    RtlInitUnicodeString(&sub, L"BootState");
-    InitializeObjectAttributes(&oa, &sub, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, svc, NULL);
-    Status = ZwCreateKey(&wl.state_key, KEY_QUERY_VALUE | KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL);
-    ZwClose(svc);
-    if (!NT_SUCCESS(Status)) {
-        LOG("creating the volatile state key: %08lx\n", Status);
-        wl.state_key = NULL;
-        return;
-    }
-    RtlInitUnicodeString(&value, WL_STATE_VALUE);
-    Status = ZwQueryValueKey(wl.state_key, &value, KeyValuePartialInformation, kv, sizeof(buf), &len);
-    if (NT_SUCCESS(Status) && kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG)) {
-        wl.next_number = (LONG)*(ULONG*)kv->Data;
-        LOG("volume numbers continue after %lu\n", (ULONG)wl.next_number);
-    }
-}
-
-static void boot_state_close(void) {
-    UNICODE_STRING value;
-    ULONG n = (ULONG)wl.next_number;
-
-    if (!wl.state_key)
-        return;
-    RtlInitUnicodeString(&value, WL_STATE_VALUE);
-    ZwSetValueKey(wl.state_key, &value, 0, REG_DWORD, &n, sizeof(n));
-    ZwClose(wl.state_key);
-    wl.state_key = NULL;
 }
 
 _Function_class_(DRIVER_UNLOAD)
@@ -299,21 +280,8 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
 
     InterlockedExchange(&wl.shutting_down, 1);
 
-    // no control request in progress after this, and none can start
-    ExWaitForRundownProtectionRelease(&wl.ctl_rundown);
-
-    // only possible if an open raced with the unload request
-    wl_close_all(true);
-
-    wl_power_uninit();
-
-    IoUnregisterShutdownNotification(wl.ctldev);
-    IoDeleteSymbolicLink(&wl.link_name);
-    IoDeleteDevice(wl.ctldev);
-
+    // PnP guarantees the bus FDO and all child PDOs were removed before DriverUnload runs.
     ExDeleteResourceLite(&wl.lock);
-
-    boot_state_close();
 
     if (log_buf) {
         ExFreePoolWithTag(log_buf, WL_TAG);
@@ -388,16 +356,16 @@ NTSTATUS wl_ensure_selftest(void) {
 
 _Function_class_(DRIVER_INITIALIZE)
 NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
-    UNICODE_STRING name;
     NTSTATUS Status;
-    wl_control_ext* ext;
     ULONG i;
+
+    UNUSED(RegistryPath);
 
     RtlZeroMemory(&wl, sizeof(wl));
     wl.drvobj = DriverObject;
-    wl.unload = wl_unload;
     InitializeListHead(&wl.volumes);
-    ExInitializeRundownProtection(&wl.ctl_rundown);
+    InitializeListHead(&wl.dying_volumes);
+    RtlInitUnicodeString(&wl.link_name, WINLUKS_CONTROL_LINK);
 
     KeInitializeSpinLock(&log_lock);
     log_buf = ExAllocatePoolWithTag(NonPagedPoolNx, WL_LOG_SIZE, WL_TAG);
@@ -410,8 +378,7 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
         return Status;
     }
 
-    LOG("WinLUKS %u.%u.%u loading\n", WINLUKS_VERSION_MAJOR, WINLUKS_VERSION_MINOR, WINLUKS_VERSION_PATCH);
-    boot_state_open(RegistryPath);
+    LOG("WinLUKS %u.%u.%u loading (PnP bus)\n", WINLUKS_VERSION_MAJOR, WINLUKS_VERSION_MINOR, WINLUKS_VERSION_PATCH);
 
     wl.selftest = WL_SELFTEST_NOT_RUN;
     ExInitializeFastMutex(&wl.selftest_lock);
@@ -422,55 +389,8 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         DriverObject->MajorFunction[i] = wl_dispatch;
 
-    RtlInitUnicodeString(&name, WINLUKS_CONTROL_DEVICE);
-
-    Status = IoCreateDevice(DriverObject, sizeof(wl_control_ext), &name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN,
-                            false, &wl.ctldev);
-    if (!NT_SUCCESS(Status)) {
-        LOG("IoCreateDevice returned %08lx\n", Status);
-        goto fail;
-    }
-
-    ext = wl.ctldev->DeviceExtension;
-    ext->type = WL_TYPE_CONTROL;
-
-    // SYSTEM and Administrators only: the control device unlocks volumes
-    wl_set_device_sd(wl.ctldev, true);
-
-    // without it a hibernation could write a volume key to disk: no driver then
-    Status = wl_power_init();
-    if (!NT_SUCCESS(Status)) {
-        LOG("wl_power_init returned %08lx\n", Status);
-        IoDeleteDevice(wl.ctldev);
-        goto fail;
-    }
-
-    RtlInitUnicodeString(&wl.link_name, WINLUKS_CONTROL_LINK);
-
-    Status = IoCreateSymbolicLink(&wl.link_name, &name);
-    if (!NT_SUCCESS(Status)) {
-        LOG("IoCreateSymbolicLink returned %08lx\n", Status);
-        wl_power_uninit();
-        IoDeleteDevice(wl.ctldev);
-        goto fail;
-    }
-
-    Status = IoRegisterLastChanceShutdownNotification(wl.ctldev);
-    if (!NT_SUCCESS(Status))
-        LOG("IoRegisterLastChanceShutdownNotification returned %08lx\n", Status);
-
-    wl.ctldev->Flags &= ~DO_DEVICE_INITIALIZING;
-
-    wl_update_unload();
+    DriverObject->DriverExtension->AddDevice = wl_add_device;
+    DriverObject->DriverUnload = wl_unload;
 
     return STATUS_SUCCESS;
-
-fail:
-    ExDeleteResourceLite(&wl.lock);
-    boot_state_close();
-    if (log_buf)
-        ExFreePoolWithTag(log_buf, WL_TAG);
-    log_buf = NULL;
-
-    return Status;
 }

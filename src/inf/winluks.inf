@@ -1,0 +1,55 @@
+; SPDX-License-Identifier: LGPL-2.1-or-later
+; Copyright (C) 2026 Dénes Tornyi
+;
+; WinLUKS: root-enumerated WDM PnP bus driver (ROOT\WINLUKS) creating child
+; volume PDOs (WinLUKS\Volume, compatible with STORAGE\Volume) for each
+; unlocked LUKS container.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   = 12/10/2026,0.2.0.0
+CatalogFile = winluks.cat
+
+[DestinationDirs]
+DefaultDestDir     = 12
+WinLUKS.CopyFiles  = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+winluks.sys = 1
+
+[Manufacturer]
+%Provider% = WinLUKS,NTamd64
+
+[WinLUKS.NTamd64]
+%BusDeviceDesc% = WinLUKS_Bus.NT, ROOT\WINLUKS
+
+[WinLUKS_Bus.NT]
+CopyFiles = WinLUKS.CopyFiles
+
+[WinLUKS.CopyFiles]
+winluks.sys
+
+[WinLUKS_Bus.NT.Services]
+AddService = %ServiceName%, 0x00000002, WinLUKS.Service
+
+[WinLUKS.Service]
+DisplayName    = %ServiceDisplay%
+Description    = %ServiceDescription%
+ServiceType    = 1          ; SERVICE_KERNEL_DRIVER
+StartType      = 3          ; SERVICE_DEMAND_START (started by PnP for ROOT\WINLUKS)
+ErrorControl   = 1          ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\winluks.sys
+
+[Strings]
+Provider           = "WinLUKS"
+DiskName           = "WinLUKS Driver Installation Disk"
+BusDeviceDesc      = "WinLUKS Virtual Volume Bus"
+ServiceName        = "winluks"
+ServiceDisplay     = "WinLUKS PnP Bus Driver"
+ServiceDescription = "WinLUKS block-level LUKS decryption bus driver"

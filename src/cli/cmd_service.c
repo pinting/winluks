@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Driver service commands: winluks install / uninstall. */
+/* PnP bus driver commands: winluks install / uninstall. */
 
 #include "cli.h"
 #include <stdio.h>
@@ -21,7 +21,7 @@ int cmd_install(int argc, WCHAR** argv) {
         GetModuleFileNameW(NULL, path, MAX_PATH);
         slash = wcsrchr(path, L'\\');
         if (slash)
-            wcscpy(slash + 1, L"winluks.sys");
+            wcscpy(slash + 1, L"winluks.inf");
     }
     path[MAX_PATH - 1] = 0;
 
@@ -41,12 +41,6 @@ int cmd_install(int argc, WCHAR** argv) {
     }
     if (err) {
         cli_print_error("installing the driver failed", err);
-        return EXIT_ERROR;
-    }
-
-    err = wl_service_start();
-    if (err && err != ERROR_SERVICE_ALREADY_RUNNING) {
-        cli_print_error("the driver was installed but didn't start", err);
         return EXIT_ERROR;
     }
 
@@ -76,4 +70,3 @@ int cmd_uninstall(void) {
 
     return EXIT_OK;
 }
-

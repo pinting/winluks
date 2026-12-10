@@ -28,7 +28,7 @@ void cli_usage(void) {
             "      --json                            machine-readable JSON output\n"
             "  winluks close <X:|UUID|N|device> [--force]   lock a container (--force: even with open files)\n"
             "  winluks close --all [--force]\n"
-            "  winluks install [winluks.sys]         install the driver (demand start)\n"
+            "  winluks install [winluks.inf]         install the PnP bus driver\n"
             "  winluks uninstall                     remove the driver\n"
             "  winluks version [--json] | log\n"
             "\n"

@@ -18,6 +18,7 @@ set(COMMON_INC ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/common)
 
 add_library(winluks SHARED
     driver/main.c
+    driver/pnp.c
     driver/volume.c
     driver/power.c
     driver/io.c
@@ -82,7 +83,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/cli/main.c)
     target_compile_definitions(winluks-cli PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     target_compile_options(winluks-cli PRIVATE -Wall -Wextra -Wno-unused-parameter -municode)
     target_link_options(winluks-cli PRIVATE -municode -static -static-libgcc)
-    target_link_libraries(winluks-cli luks setupapi advapi32 user32 shell32 powrprof)
+    target_link_libraries(winluks-cli luks setupapi newdev crypt32 advapi32 user32 shell32 powrprof)
 endif()
 
 # --------------------------------------

@@ -121,12 +121,21 @@ void luks_burn_stack(void) {
 
 void luks_clear_xmm(void) {
 #if defined(__GNUC__) && defined(__x86_64__)
+#ifdef _WIN32
+    /* On Windows x64 ABI, XMM6-XMM15 are callee-saved (restored by each AES-NI function's
+     * epilogue before returning here). Clobbering them in inline asm would make GCC save
+     * and restore them on the stack; zero only the volatile XMM0-XMM5 registers here. */
+    __asm__ __volatile__("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2\n\t"
+                         "pxor %%xmm3, %%xmm3\n\tpxor %%xmm4, %%xmm4\n\tpxor %%xmm5, %%xmm5"
+                         ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5");
+#else
     __asm__ __volatile__("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2\n\tpxor %%xmm3, %%xmm3\n\t"
                          "pxor %%xmm4, %%xmm4\n\tpxor %%xmm5, %%xmm5\n\tpxor %%xmm6, %%xmm6\n\tpxor %%xmm7, %%xmm7\n\t"
                          "pxor %%xmm8, %%xmm8\n\tpxor %%xmm9, %%xmm9\n\tpxor %%xmm10, %%xmm10\n\tpxor %%xmm11, %%xmm11\n\t"
                          "pxor %%xmm12, %%xmm12\n\tpxor %%xmm13, %%xmm13\n\tpxor %%xmm14, %%xmm14\n\tpxor %%xmm15, %%xmm15"
                          ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
                          "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
 #endif
 }
 

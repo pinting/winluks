@@ -35,7 +35,7 @@ if exist "%INSTALL_DIR%\winluks.exe" (
 )
 
 echo Removing installed WinLUKS files from %INSTALL_DIR%...
-for %%F in (winluks.sys winluks.exe winlukstray.exe) do (
+for %%F in (winluks.sys winluks.inf winluks.cat winluks.cer winluks.exe winlukstray.exe) do (
     if exist "%INSTALL_DIR%\%%F" del /F /Q "%INSTALL_DIR%\%%F" >nul 2>&1
 )
 

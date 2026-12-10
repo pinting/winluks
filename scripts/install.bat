@@ -17,7 +17,7 @@ set "SRC_DIR=%~dp0"
 set "INSTALL_DIR=%SystemDrive%\opt\bin"
 set "TASK_NAME=WinLuksTray"
 
-for %%F in (winluks.sys winluks.exe winlukstray.exe uninstall.bat) do (
+for %%F in (winluks.sys winluks.inf winluks.cat winluks.cer winluks.exe winlukstray.exe uninstall.bat) do (
     if not exist "%SRC_DIR%%%F" (
         echo Error: missing "%SRC_DIR%%%F"
         exit /b 1
@@ -31,13 +31,16 @@ taskkill /F /IM winlukstray.exe >nul 2>&1
 
 if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
     copy /Y "%SRC_DIR%winluks.sys" "%INSTALL_DIR%\winluks.sys" >nul || exit /b 1
+    copy /Y "%SRC_DIR%winluks.inf" "%INSTALL_DIR%\winluks.inf" >nul || exit /b 1
+    copy /Y "%SRC_DIR%winluks.cat" "%INSTALL_DIR%\winluks.cat" >nul || exit /b 1
+    copy /Y "%SRC_DIR%winluks.cer" "%INSTALL_DIR%\winluks.cer" >nul || exit /b 1
     copy /Y "%SRC_DIR%winluks.exe" "%INSTALL_DIR%\winluks.exe" >nul || exit /b 1
     copy /Y "%SRC_DIR%winlukstray.exe" "%INSTALL_DIR%\winlukstray.exe" >nul || exit /b 1
 )
 copy /Y "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winluks.bat" >nul || exit /b 1
 
-echo Installing WinLUKS driver...
-"%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.sys" || exit /b 1
+echo Installing WinLUKS PnP bus driver...
+"%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.inf" || exit /b 1
 
 echo Checking system PATH...
 powershell -NoProfile -Command ^
