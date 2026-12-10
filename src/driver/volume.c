@@ -350,6 +350,31 @@ static bool queue_work(wl_volume* vol, bool teardown, bool unregister, PVOID not
     return true;
 }
 
+/* The lower device wants its medium verified: it's being removed, or the medium was changed.
+ * Like a surprise removal: no request may reach it any more (it could be another medium).
+ * Called at up to DISPATCH_LEVEL by a request in flight, whose rundown reference keeps a
+ * teardown from going past the point where it clears DO_VERIFY_VOLUME. */
+void wl_medium_lost(wl_volume* vol) {
+    LONG known;
+
+    if (vol->state == WINLUKS_STATE_DEAD)
+        return;
+
+    // first of all: a close under way that fails looks at it (teardown_failed)
+    known = InterlockedExchange(&vol->device_gone, 1);
+
+    vol->devobj->Flags |= DO_VERIFY_VOLUME;
+    InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
+
+    if (known || InterlockedCompareExchange(&vol->teardown_started, 0, 0))
+        return;
+
+    LOG("volume %lu: the underlying device lost its medium\n", vol->number);
+
+    if (!queue_work(vol, true, false, NULL))
+        LOG("volume %lu: couldn't queue teardown\n", vol->number);
+}
+
 _Function_class_(DRIVER_NOTIFICATION_CALLBACK_ROUTINE)
 static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Context) {
     TARGET_DEVICE_REMOVAL_NOTIFICATION* n = NotificationStructure;
@@ -603,6 +628,11 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
         LOG("volume %lu: IOCTL_MOUNTMGR_DELETE_POINTS returned %08lx\n", vol->number, Status);
 
     ExWaitForRundownProtectionRelease(&vol->rundown);
+
+    /* The file system has verified the volume by now (dismount_fs opens it). Once the device is
+     * deleted nobody can open it to do so any more, and what is left of the file system's cache
+     * would be retried for as long as the flag is set. */
+    devobj->Flags &= ~DO_VERIFY_VOLUME;
 
     // new opens fail with STATUS_NO_SUCH_DEVICE once the device is delete-pending
     IoDeleteDevice(devobj);

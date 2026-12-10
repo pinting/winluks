@@ -260,6 +260,7 @@ ULONG wl_count_volumes(void);
 NTSTATUS wl_ioctl_close(PIRP Irp);
 NTSTATUS wl_ioctl_list(PIRP Irp);
 NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_callback);
+void wl_medium_lost(wl_volume* vol);
 void wl_close_all(bool force);
 void wl_flush_all_lower(void);
 NTSTATUS wl_lower_ioctl(wl_volume* vol, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen, ULONG_PTR* ret_len);

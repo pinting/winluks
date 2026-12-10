@@ -101,10 +101,8 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * `winluks.sys` can't be replaced while containers are open: `winluks install` (and
   `install.bat`) stops the old driver when it can, and otherwise puts the new one in place
   for the next restart and says so.
-* If a disk with NTFS is pulled out while files are being written to it, NTFS doesn't always
-  let go of the old mount. The volume is closed and its key wiped, and containers can be
-  opened as before, but once stopped (to update it, say) the driver can't start again before
-  the next restart.
+* If a removable disk reports that its medium may have been changed, the volume is closed at
+  once, as if the disk had been pulled out: what comes back may be another disk.
 * Disk Management shows a whole-disk container as an uninitialized disk; initializing it
   overwrites the LUKS header.
 * The driver is test-signed, so Windows must run with `bcdedit /set testsigning on`.

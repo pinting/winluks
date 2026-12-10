@@ -110,6 +110,19 @@ static NTSTATUS dead_status(wl_volume* vol, PIRP Irp) {
     return STATUS_NO_SUCH_DEVICE;
 }
 
+/* The status of a request the lower device has answered, for the file system's IRP.
+ * STATUS_VERIFY_REQUIRED (a USB disk's answer just before its removal is announced, or a card
+ * reader's after its card was changed) is about the lower device: passed on as it is, the file
+ * system would verify that one, or ours in a state we know nothing of, and may never let go.
+ * Nobody verifies the lower device, and the medium in it may be another one by now. */
+static NTSTATUS lower_status(wl_volume* vol, PIRP Irp, NTSTATUS Status) {
+    if (Status != STATUS_VERIFY_REQUIRED)
+        return Status;
+
+    wl_medium_lost(vol);
+    return dead_status(vol, Irp);
+}
+
 static void queue_irp(wl_volume* vol, PIRP Irp, PVOID work) {
     KIRQL irql;
 
@@ -128,6 +141,8 @@ static void queue_irp(wl_volume* vol, PIRP Irp, PVOID work) {
 
 static void finish_irp(wl_volume* vol, PIRP Irp, NTSTATUS Status, ULONG_PTR info) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+
+    Status = lower_status(vol, Irp, Status);
 
     if (NT_SUCCESS(Status)) {
         if (IrpSp->MajorFunction == IRP_MJ_READ) {
@@ -904,6 +919,7 @@ static NTSTATUS __stdcall read_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
         Irp->IoStatus.Status = STATUS_UNEXPECTED_IO_ERROR;
     }
 
+    Irp->IoStatus.Status = lower_status(vol, Irp, Irp->IoStatus.Status);
     Irp->IoStatus.Information = 0;
     InterlockedIncrement64(&vol->errors);
 
@@ -923,8 +939,10 @@ static NTSTATUS __stdcall flush_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOI
 
     if (NT_SUCCESS(Irp->IoStatus.Status))
         InterlockedIncrement64(&vol->flushes);
-    else
+    else {
+        Irp->IoStatus.Status = lower_status(vol, Irp, Irp->IoStatus.Status);
         InterlockedIncrement64(&vol->errors);
+    }
 
     if (Irp->PendingReturned)
         IoMarkIrpPending(Irp);
@@ -1313,6 +1331,8 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
         InterlockedIncrement(&vol->trims);
     else
         LOG("volume %lu: TRIM of %lu ranges failed on the underlying device: %08lx\n", vol->number, m, Status);
+
+    Status = lower_status(vol, Irp, Status);
 
     ExReleaseRundownProtection(&vol->rundown);
     ExFreePoolWithTag(out, WL_TAG);
