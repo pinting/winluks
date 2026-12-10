@@ -93,7 +93,8 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
   volume is closed before Windows sleeps, hibernates or shuts down. Closing wipes the key
   and every copy the driver can reach: the cipher runs at `DISPATCH_LEVEL` in short chunks
   so Windows never saves its XMM registers (which hold round keys) anywhere but the current
-  stack, and that stack is zeroed afterwards. Test F12 searches the guest's RAM for the
+  stack, and that stack is zeroed afterwards (the YMM registers of the VAES cipher are
+  cleared after every chunk). Test F12 searches the guest's RAM for the
   key after hibernation and after a hybrid shutdown.
 * WinLUKS volumes do not support shadow copies or paging, hibernation and crash dump
   files.
