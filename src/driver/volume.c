@@ -401,15 +401,18 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
 
 // Dismounts whatever file system is mounted on the volume. On success *h holds a
 // handle that keeps the (now unmounted) volume locked until the device is deleted.
-static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h) {
+// *stuck (optional): forced, but the file system is mounted still.
+static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h, bool* stuck) {
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     NTSTATUS Status, lock_status;
     PVPB vpb;
     KIRQL irql;
-    bool mounted, stuck = false;
+    bool mounted;
 
     *h = NULL;
+    if (stuck)
+        *stuck = false;
 
     // nothing mounted: make sure nothing can mount from now on. In one go: a file system that
     // mounted in between would lose its volume without being dismounted.
@@ -430,6 +433,8 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h) {
     if (!NT_SUCCESS(Status)) {
         LOG("volume %lu: opening for dismount failed: %08lx\n", vol->number, Status);
         *h = NULL;
+        if (stuck)
+            *stuck = true;
         return force ? STATUS_SUCCESS : Status;
     }
 
@@ -463,17 +468,9 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h) {
     vpb = vol->devobj->Vpb;
     if (vpb && !(vpb->Flags & VPB_MOUNTED))
         vpb->Flags |= VPB_LOCKED;
-    else if (vpb && !NT_SUCCESS(Status))
-        stuck = true;
+    else if (vpb && !NT_SUCCESS(Status) && stuck)
+        *stuck = true;
     IoReleaseVpbSpinLock(irql);
-
-    /* It isn't: it couldn't write what the dismount had to (the disk was pulled out during the
-     * close, say). Like a removed medium then: it verifies, fails and lets go. Otherwise it
-     * would keep the deleted device, and the driver could never unload. */
-    if (stuck) {
-        LOG("volume %lu: still mounted: as if its medium were removed\n", vol->number);
-        vol->devobj->Flags |= DO_VERIFY_VOLUME;
-    }
 
     return STATUS_SUCCESS;
 }
@@ -532,6 +529,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     HANDLE dismount_handle = NULL;
     PVOID notify;
     NTSTATUS Status;
+    bool stuck = false;
 
     if (InterlockedCompareExchange(&vol->teardown_started, 1, 0) != 0)
         return STATUS_DEVICE_BUSY;
@@ -565,7 +563,22 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     } else
         InterlockedCompareExchange(&vol->state, WINLUKS_STATE_CLOSING, WINLUKS_STATE_ACTIVE);
 
-    Status = dismount_fs(vol, force, &dismount_handle);
+    Status = dismount_fs(vol, force, &dismount_handle, &stuck);
+    if (NT_SUCCESS(Status) && stuck && !device_gone) {
+        /* The file system couldn't write what a dismount has to (the disk was pulled out
+         * during the close, say) and is mounted still. It would keep the deleted device, and
+         * the driver could never unload: take the way of a removed medium, which lets go
+         * without writing. */
+        LOG("volume %lu: still mounted: closing as after a removal\n", vol->number);
+        if (dismount_handle)
+            ZwClose(dismount_handle);
+        dismount_handle = NULL;
+        device_gone = true;
+        InterlockedExchange(&vol->no_target_relation, 1);
+        devobj->Flags |= DO_VERIFY_VOLUME;
+        InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
+        Status = dismount_fs(vol, true, &dismount_handle, NULL);
+    }
     if (!NT_SUCCESS(Status)) {
         // still in use: back to normal service
         if (!device_gone)
@@ -575,10 +588,6 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
         ObDereferenceObject(devobj);
         return Status;
     }
-
-    // the device went while we were closing: the file system must see a removed medium
-    if (InterlockedCompareExchange(&vol->device_gone, 0, 0))
-        devobj->Flags |= DO_VERIFY_VOLUME;
 
     // from here on, every request fails
     InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
