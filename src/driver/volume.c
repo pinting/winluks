@@ -519,6 +519,46 @@ static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
     IoReleaseVpbSpinLock(irql);
 }
 
+/* Has exFAT and FAT forget the volume for good, with what they couldn't write to it.
+ * To a file system, a volume whose medium has gone may come back: Windows' cache manager goes
+ * on trying to write a file's last pages, once a second and for ever (exFAT tells it
+ * STATUS_WRONG_VOLUME), and keeps the file, with it the device, and the driver can't unload.
+ * A device that PnP removes is known not to come back; ours isn't one of PnP's. This also
+ * finds volumes the file system has dismounted and only keeps for open files. */
+static void invalidate_fs(wl_volume* vol) {
+    static const WCHAR* const names[] = { L"\\ExFat", L"\\Fat" };
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    UNICODE_STRING us;
+    HANDLE volume, fs;
+    NTSTATUS Status;
+
+    // for its attributes only: a direct open, which doesn't reach (or mount) a file system
+    InitializeObjectAttributes(&oa, &vol->devname, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwCreateFile(&volume, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, NULL, 0,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(Status)) {
+        LOG("volume %lu: opening to invalidate failed: %08lx\n", vol->number, Status);
+        return;
+    }
+
+    for (unsigned int i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        RtlInitUnicodeString(&us, names[i]);
+        InitializeObjectAttributes(&oa, &us, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        Status = ZwCreateFile(&fs, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, NULL, 0,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+        if (!NT_SUCCESS(Status))
+            continue;       // not loaded
+
+        Status = ZwFsControlFile(fs, NULL, NULL, NULL, &iosb, FSCTL_INVALIDATE_VOLUMES, &volume, sizeof(volume), NULL, 0);
+        if (!NT_SUCCESS(Status))
+            LOG("volume %lu: FSCTL_INVALIDATE_VOLUMES (%S) returned %08lx\n", vol->number, names[i], Status);
+        ZwClose(fs);
+    }
+
+    ZwClose(volume);
+}
+
 /* The last thing before the device is deleted: nothing is mounted on it, unless the file
  * system won't let go, and nothing will be. The I/O manager mounts and verifies with the
  * DeviceLock held: waits out the one that does so now, and keeps others away until the device
@@ -551,7 +591,7 @@ static bool end_mounts(wl_volume* vol, HANDLE* h) {
             KeSetEvent(&devobj->DeviceLock, IO_NO_INCREMENT, FALSE);
         KeLeaveCriticalRegion();
 
-        LOG("volume %lu: mounted again during the close\n", vol->number);
+        LOG("volume %lu: mounted still, or again\n", vol->number);
         dismount_fs(vol, true, &again, NULL);
         if (*h)
             ZwClose(*h);
@@ -696,6 +736,9 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
         LOG("volume %lu: IOCTL_MOUNTMGR_DELETE_POINTS returned %08lx\n", vol->number, Status);
 
     ExWaitForRundownProtectionRelease(&vol->rundown);
+
+    if (force || device_gone)
+        invalidate_fs(vol);     // (a close that had to wait for nobody leaves nothing behind)
 
     locked = end_mounts(vol, &dismount_handle);
 
