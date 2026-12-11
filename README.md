@@ -103,6 +103,10 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
   for the next restart and says so.
 * If a removable disk reports that its medium may have been changed, the volume is closed at
   once, as if the disk had been pulled out: what comes back may be another disk.
+* If a disk with NTFS or exFAT is pulled out while files are being written to it, Windows
+  doesn't always let go of the old volume. It is closed and its key wiped, and containers can
+  be opened as before, but the driver can't be stopped and started again (to update it, say)
+  before the next restart. With ext4 this hasn't been seen.
 * Disk Management shows a whole-disk container as an uninitialized disk; initializing it
   overwrites the LUKS header.
 * The driver is test-signed, so Windows must run with `bcdedit /set testsigning on`.
