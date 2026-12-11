@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # Copyright (C) 2026 Dénes Tornyi
 #
-# make [BUILD_TYPE=Debug]  cross-compile winluks.sys and winluks.exe with MinGW-w64 and
-#                          test-sign them into dist/
-# make clean               remove build/ and dist/
+#   make          Build and test-sign winluks.sys, winluks.exe and winlukstray.exe into dist/ (BUILD_TYPE=Debug)
+#
+#   make clean    Remove build/ and dist/
 
 SHELL := bash
 .SHELLFLAGS := -euo pipefail -c

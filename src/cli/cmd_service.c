@@ -59,6 +59,11 @@ int cmd_install(int argc, WCHAR** argv) {
     }
 
     err = wl_service_start();
+    if (err == ERROR_INVALID_IMAGE_HASH) {
+        fprintf(stderr, "winluks: the driver was installed, but Windows starts it only with test signing on "
+                "(bcdedit /set testsigning on, then restart)\n");
+        return EXIT_ERROR;
+    }
     if (err && err != ERROR_SERVICE_ALREADY_RUNNING) {
         cli_print_error("the driver was installed but didn't start", err);
         return EXIT_ERROR;

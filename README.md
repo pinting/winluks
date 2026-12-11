@@ -8,11 +8,11 @@
 > And not merely asking: I put an agent in a sandbox with a VM and run it
 > in an infinite loop so it can write and test drivers on its own.
 >
-> Everything is provided as is, with no warranty!
+> Everything is provided as is, with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
+> As far as the law allows, the authors aren't liable for any damage or
+> loss that comes from using it, data loss included.
 > Not affiliated with or endorsed by any company mentioned here.
->
-> **WORK IN PROGRESS!**
 
 ![Opening a LUKS2 disk containing an ext4 file system on Windows with WinLUKS and WinExt4](screenshot.png)
 
@@ -119,7 +119,7 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
   before the next restart. With ext4 this hasn't been seen.
 * Disk Management shows a whole-disk container as an uninitialized disk; initializing it
   overwrites the LUKS header.
-* The driver is test-signed, so Windows must run with `bcdedit /set testsigning on`.
+* The driver is test-signed, so Windows must run with test signing on; `install.bat` turns it on.
 
 ## Building
 
@@ -130,7 +130,7 @@ make
 
 ## Installing
 
-Copy the contents of `dist/` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `install.bat`,
+Copy the contents of `dist` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `install.bat`,
 `uninstall.bat`) into one folder on the Windows machine (for example `C:\winluks`).
 
 1. Back up the disk you want to open. Open it with `--readonly` until you trust the driver.
@@ -138,18 +138,11 @@ Copy the contents of `dist/` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `
    otherwise changing the boot configuration can trigger BitLocker recovery.
 3. Turn off Secure Boot in the UEFI firmware settings. Windows doesn't allow test signing
    while Secure Boot is on.
-4. From an elevated prompt, turn on test signing and restart:
-
-   ```
-   bcdedit /set testsigning on
-   shutdown /r /t 0
-   ```
-
-5. Turn off hibernation and Fast Startup (`powercfg /h off` turns off both); `open` refuses
+4. Turn off hibernation and Fast Startup (`powercfg /h off` turns off both); `open` refuses
    to run while hibernation is on.
-6. Optionally exclude the install folder from Microsoft Defender so it doesn't quarantine the
+5. Optionally exclude the install folder from Microsoft Defender so it doesn't quarantine the
    freshly built binaries: `Add-MpPreference -ExclusionPath C:\opt\bin` (PowerShell).
-7. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
+6. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
    automatically requests Administrator privileges via UAC):
 
    ```
@@ -159,12 +152,15 @@ Copy the contents of `dist/` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `
    To open containers on USB and removable disks too, run `install.bat --allow-removable`
    (see Limitations).
 
-   This copies `winluks.sys`, `winluks.exe`, `winlukstray.exe`, and `uninstall-winluks.bat`
-   to `C:\opt\bin`, installs and starts the demand-start kernel driver (no reboot needed),
+   It turns on test signing (`bcdedit /set testsigning on`) and, if it wasn't on yet, asks for
+   a restart.
+
+   It copies `winluks.sys`, `winluks.exe`, `winlukstray.exe`, and `uninstall-winluks.bat`
+   to `C:\opt\bin`, installs and starts the demand-start kernel driver,
    adds `C:\opt\bin` to the system `PATH` if not already present, registers `winlukstray.exe`
    as a logon auto-start task (`WinLuksTray`) if not already present, and starts the tray icon.
 
-8. Open a container from the system tray (`winlukstray.exe` — click the lock icon and pick a
+7. Open a container from the system tray (`winlukstray.exe` — click the lock icon and pick a
    drive to enter its passphrase) or from an elevated prompt:
 
    ```
@@ -177,7 +173,7 @@ To open ext4 file systems inside containers, also install
 and gives it a drive letter.
 
 To uninstall, close every volume (`winluks close --all`) and run
-`C:\opt\bin\uninstall-winluks.bat` (or `uninstall.bat` from `dist/` — it also auto-elevates
+`C:\opt\bin\uninstall-winluks.bat` (or `uninstall.bat` from `dist` — it also auto-elevates
 via UAC). Turn test signing off again with `bcdedit /set testsigning off` once no test-signed
 driver is installed.
 
