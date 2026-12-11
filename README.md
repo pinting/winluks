@@ -101,8 +101,10 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * `winluks.sys` can't be replaced while containers are open: `winluks install` (and
   `install.bat`) stops the old driver when it can, and otherwise puts the new one in place
   for the next restart and says so.
-* If a removable disk reports that its medium may have been changed, the volume is closed at
-  once, as if the disk had been pulled out: what comes back may be another disk.
+* If a removable disk reports that its medium may have been changed (a USB stick that didn't
+  answer for a while does so too), the volume stays open if the LUKS header it was opened with
+  is still there. Otherwise, and always with a detached header, it is closed at once, as if
+  the disk had been pulled out.
 * If a disk with NTFS or exFAT is pulled out while files are being written to it, Windows
   doesn't always let go of the old volume. It is closed and its key wiped, and containers can
   be opened as before, but the driver can't be stopped and started again (to update it, say)
