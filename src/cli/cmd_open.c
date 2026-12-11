@@ -165,8 +165,8 @@ int cmd_open(int argc, WCHAR** argv) {
 
     /* Before asking for the passphrase: the driver would refuse anyway. (WINLUKS_TEST_SKIP_POWER_CHECK
      * leaves the refusal to the driver, so the tests can check that it does refuse.) */
-    if (!o.test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_POWER_CHECK") && wl_fast_startup_on()) {
-        cli_fast_startup_message();
+    if (!o.test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_POWER_CHECK") && wl_hibernation_on()) {
+        cli_hibernation_message();
         return EXIT_ERROR;
     }
 
@@ -178,6 +178,13 @@ int cmd_open(int argc, WCHAR** argv) {
     if (r)
         goto end;
     have_dev = true;
+
+    // the driver's rule too, like the one above
+    if (!o.test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_REMOVABLE_CHECK") && wl_removable_refused(dev.h)) {
+        cli_removable_message();
+        r = EXIT_ERROR;
+        goto end;
+    }
 
     /* A detached header can't tell whether the device is the right one; one that holds a
      * partition table or a file system certainly isn't (disk numbers change when disks come
@@ -343,11 +350,14 @@ int cmd_open(int argc, WCHAR** argv) {
                 fprintf(stderr, "winluks: %ls changed while it was being opened (a disk added or removed?): try again\n", nt_path);
                 break;
             case ERROR_NOT_READY:       // STATUS_POWER_STATE_INVALID among others
-                if (wl_fast_startup_on())
-                    cli_fast_startup_message();
+                if (wl_hibernation_on())
+                    cli_hibernation_message();
                 else
                     cli_print_error("the driver refused to open the container (if Windows is going to sleep or hibernate, "
                                 "open it when it's back)", err);
+                break;
+            case ERROR_ACCESS_DISABLED_BY_POLICY:   // STATUS_ACCESS_DISABLED_BY_POLICY_DEFAULT
+                cli_removable_message();
                 break;
             default:
                 cli_print_error("the driver refused to open the container", err);

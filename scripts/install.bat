@@ -2,14 +2,31 @@
 setlocal EnableExtensions
 
 set "SELF_BAT=%~f0"
+set "ELEVATED="
+set "ALLOW_REMOVABLE="
+:next_arg
+if "%~1"=="" goto args_done
+if /I "%~1"=="--elevated" (
+    set "ELEVATED=1"
+) else if /I "%~1"=="--allow-removable" (
+    set "ALLOW_REMOVABLE=--allow-removable"
+) else (
+    echo Usage: install.bat [--allow-removable]
+    echo   --allow-removable   open containers on USB and removable disks, too
+    exit /b 1
+)
+shift
+goto next_arg
+:args_done
+
 net session >nul 2>&1
 if errorlevel 1 (
-    if /I "%~1"=="--elevated" (
+    if defined ELEVATED (
         echo Error: Administrator privileges are required.
         exit /b 1
     )
     echo Requesting Administrator privileges...
-    powershell -NoProfile -Command "Start-Process -FilePath $env:ComSpec -ArgumentList '/c', ('\"' + $env:SELF_BAT + '\" --elevated') -Verb RunAs -Wait"
+    powershell -NoProfile -Command "Start-Process -FilePath $env:ComSpec -ArgumentList '/c', ('\"' + $env:SELF_BAT + '\" --elevated ' + $env:ALLOW_REMOVABLE) -Verb RunAs -Wait"
     exit /b %errorlevel%
 )
 
@@ -37,7 +54,7 @@ if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
 copy /Y "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winluks.bat" >nul || exit /b 1
 
 echo Installing WinLUKS driver...
-"%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.sys" || exit /b 1
+"%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.sys" %ALLOW_REMOVABLE% || exit /b 1
 
 echo Checking system PATH...
 powershell -NoProfile -Command ^

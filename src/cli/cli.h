@@ -23,7 +23,8 @@ void cli_usage(void);
 
 /* util.c */
 void cli_print_error(const char* what, DWORD err);
-void cli_fast_startup_message(void);
+void cli_hibernation_message(void);
+void cli_removable_message(void);
 int cli_exit_code_for(DWORD err);
 void cli_format_uuid(const uint8_t* u, char* out);
 const char* cli_mode_name(uint32_t mode);

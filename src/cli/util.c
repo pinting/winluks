@@ -22,14 +22,21 @@ void cli_print_error(const char* what, DWORD err) {
     fprintf(stderr, "winluks: %s: %ls (error %lu)\n", what, msg, err);
 }
 
-void cli_fast_startup_message(void) {
+void cli_hibernation_message(void) {
     fprintf(stderr,
-            "winluks: Windows' fast startup is on, so \"Shut down\" hibernates Windows: the container would stay\n"
-            "mounted, its key would be written to the hibernation file, and changes made to it elsewhere (Linux)\n"
-            "in the meantime would be corrupted. Turn fast startup off first, then open again:\n"
-            "  powercfg /hibernate off      (turns off hibernation, and with it fast startup), or\n"
-            "  Control Panel > Power Options > Choose what the power buttons do > clear \"Turn on fast startup\"\n"
-            "  (reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\" /v HiberbootEnabled /t REG_DWORD /d 0 /f)\n");
+            "winluks: hibernation is on (Windows' fast startup, which makes \"Shut down\" hibernate, needs it too):\n"
+            "the container would stay mounted, its key would be written to the hibernation file, and changes made\n"
+            "to it elsewhere (Linux) in the meantime would be corrupted. Turn it off first (as administrator),\n"
+            "then open again:\n"
+            "  powercfg /hibernate off      (turns off fast startup as well)\n");
+}
+
+void cli_removable_message(void) {
+    fprintf(stderr,
+            "winluks: this is a USB or removable disk, and WinLUKS was installed not to open containers on those:\n"
+            "pulling one out while it's open can lose data and crash Windows. To allow them all the same, install\n"
+            "again with the option (as administrator); always close the container before unplugging the disk:\n"
+            "  install.bat --allow-removable      (or: winluks install --allow-removable)\n");
 }
 
 int cli_exit_code_for(DWORD err) {

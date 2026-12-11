@@ -320,7 +320,7 @@ static bool stop_running_driver(void) {
  * still referenced), it is renamed (a loaded image can be renamed, not overwritten) and
  * deleted at the next restart, and the new one is put in its place: then the result is
  * ERROR_SUCCESS_REBOOT_REQUIRED, the new driver loading at the next restart. */
-DWORD wl_service_install(const WCHAR* sys_path) {
+DWORD wl_service_install(const WCHAR* sys_path, bool allow_removable) {
     WCHAR dest[MAX_PATH], old[MAX_PATH + 64];
     SC_HANDLE scm, svc;
     DWORD err = ERROR_SUCCESS;
@@ -377,6 +377,14 @@ DWORD wl_service_install(const WCHAR* sys_path) {
     if (svc)
         CloseServiceHandle(svc);
     CloseServiceHandle(scm);
+
+    // every install decides anew; the driver reads it at each open
+    if (err == ERROR_SUCCESS) {
+        DWORD v = allow_removable;
+
+        err = RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\" WINLUKS_SERVICE_NAME L"\\Parameters",
+                              L"" WINLUKS_ALLOW_REMOVABLE, REG_DWORD, &v, sizeof(v));
+    }
 
     return err == ERROR_SUCCESS && reboot ? ERROR_SUCCESS_REBOOT_REQUIRED : err;
 }

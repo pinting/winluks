@@ -185,6 +185,7 @@ struct _wl_volume {
     bool readonly;
     bool discards;
     bool removable;
+    bool unpluggable;               // removable, or on a bus that is for plugging things in and out
     bool detached_header;
     uint64_t header_offset;     // of the LUKS header it was opened with (the second one, say)
 
@@ -259,7 +260,7 @@ NTSTATUS wl_ensure_selftest(void);
 NTSTATUS wl_power_init(void);
 void wl_power_uninit(void);
 bool wl_hibernation_possible(void);
-bool wl_fast_startup_on(void);
+bool wl_read_dword(const WCHAR* key, const WCHAR* value, ULONG* out);
 
 // volume.c
 NTSTATUS wl_ioctl_open(PIRP Irp);

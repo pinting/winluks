@@ -17,7 +17,8 @@ DWORD wl_enable_privilege(const WCHAR* name);
 // Opens \\.\WinLuks, starting the service if it is installed but stopped.
 DWORD wl_open_control(HANDLE* h);
 DWORD wl_driver_version(HANDLE ctl, winluks_version_reply* r);
-bool wl_fast_startup_on(void);
+bool wl_hibernation_on(void);
+bool wl_removable_refused(HANDLE h);
 // *out is malloc'd
 DWORD wl_driver_list(HANDLE ctl, winluks_list_reply** out);
 DWORD wl_driver_open(HANDLE ctl, winluks_open_request* req, winluks_open_reply* reply);
@@ -27,7 +28,7 @@ DWORD wl_driver_log(HANDLE ctl, char** text, DWORD* len);
 
 // ---- service ----
 
-DWORD wl_service_install(const WCHAR* sys_path);
+DWORD wl_service_install(const WCHAR* sys_path, bool allow_removable);
 DWORD wl_service_uninstall(void);
 DWORD wl_service_start(void);
 bool wl_service_installed(void);

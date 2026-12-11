@@ -11,10 +11,22 @@
 
 int cmd_install(int argc, WCHAR** argv) {
     WCHAR path[MAX_PATH], full[MAX_PATH];
+    const WCHAR* sys = NULL;
+    bool allow_removable = false;
     DWORD err;
 
-    if (argc > 0)
-        wcsncpy(path, argv[0], MAX_PATH - 1);
+    for (int i = 0; i < argc; i++) {
+        if (!wcscmp(argv[i], L"--allow-removable"))
+            allow_removable = true;
+        else if (argv[i][0] == L'-' || sys) {
+            cli_usage();
+            return EXIT_USAGE;
+        } else
+            sys = argv[i];
+    }
+
+    if (sys)
+        wcsncpy(path, sys, MAX_PATH - 1);
     else {
         WCHAR* slash;
 
@@ -33,7 +45,9 @@ int cmd_install(int argc, WCHAR** argv) {
         return EXIT_ERROR;
     }
 
-    err = wl_service_install(full);
+    err = wl_service_install(full, allow_removable);
+    if (err == ERROR_SUCCESS || err == ERROR_SUCCESS_REBOOT_REQUIRED)
+        printf("containers on USB and removable disks: %s\n", allow_removable ? "allowed" : "refused (--allow-removable allows them)");
     if (err == ERROR_SUCCESS_REBOOT_REQUIRED) {
         printf("driver installed; the old one is still loaded (open containers, or a closed volume something still "
                "references): restart Windows to load the new one\n");

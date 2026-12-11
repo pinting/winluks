@@ -620,7 +620,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     HANDLE dismount_handle = NULL;
     PVOID notify;
     NTSTATUS Status;
-    bool stuck = false;
+    bool stuck = false, locked;
 
     if (InterlockedCompareExchange(&vol->teardown_started, 1, 0) != 0)
         return STATUS_DEVICE_BUSY;
@@ -1005,6 +1005,7 @@ static void query_lower(wl_volume* vol) {
     DEVICE_TRIM_DESCRIPTOR td;
     DISK_GEOMETRY geom;
     STORAGE_HOTPLUG_INFO hp;
+    STORAGE_DEVICE_DESCRIPTOR dd;
     ULONG_PTR ret;
     NTSTATUS Status;
 
@@ -1049,11 +1050,29 @@ static void query_lower(wl_volume* vol) {
     if (NT_SUCCESS(Status) && ret >= sizeof(hp) && (hp.MediaRemovable || hp.DeviceHotplug))
         vol->removable = true;
 
+    vol->unpluggable = vol->removable;
+    q.PropertyId = StorageDeviceProperty;
+    RtlZeroMemory(&dd, sizeof(dd));
+    Status = wl_lower_ioctl(vol, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), &dd, sizeof(dd), &ret);
+    if (NT_SUCCESS(Status) && ret >= FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength) &&
+        (dd.BusType == BusTypeUsb || dd.BusType == BusType1394))
+        vol->unpluggable = true;
+
     Status = wl_lower_ioctl(vol, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, NULL);
     if (Status == STATUS_MEDIA_WRITE_PROTECTED) {
         LOG("volume %lu: underlying device is write-protected\n", vol->number);
         vol->readonly = true;
     }
+}
+
+/* Containers on USB and removable disks are only opened if the administrator chose so when
+ * installing ("winluks install --allow-removable"): pulling a disk out from under a mounted
+ * file system loses what wasn't written yet, and is where Windows itself is at its weakest. */
+static bool removable_allowed(void) {
+    ULONG v = 0;
+
+    return wl_read_dword(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\winluks\\Parameters",
+                         L"" WINLUKS_ALLOW_REMOVABLE, &v) && v != 0;
 }
 
 /* Makes the underlying device ours alone with an exclusive (share-nothing) open. That
@@ -1186,10 +1205,12 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     if (!NT_SUCCESS(Status))
         goto end;
 
-    /* With fast startup, "shut down" hibernates the kernel: the volume would stay mounted, and
-     * its key would be written to the hibernation file. And no opens while the system is on
+    /* Not while Windows can hibernate (fast startup, whose "shut down" hibernates the kernel,
+     * needs that too): the volume would stay mounted, and its key would be written to the
+     * hibernation file. Nothing overrides this; that volumes are closed before a hibernation
+     * (power.c) is for one that is turned on while they're open. And no opens while the system is on
      * its way out of S0 (power.c closes everything then). */
-    if (InterlockedCompareExchange(&wl.leaving_s0, 0, 0) || wl_fast_startup_on()) {
+    if (InterlockedCompareExchange(&wl.leaving_s0, 0, 0) || wl_hibernation_possible()) {
         Status = STATUS_POWER_STATE_INVALID;
         goto end;
     }
@@ -1313,6 +1334,12 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     vol->lower_length = (uint64_t)gli.Length.QuadPart;
 
     query_lower(vol);
+
+    if (vol->unpluggable && !removable_allowed()) {
+        LOG("volume %lu: refusing to open a container on a USB or removable disk\n", vol->number);
+        Status = STATUS_ACCESS_DISABLED_BY_POLICY_DEFAULT;
+        goto end;
+    }
 
     // the file system never sends us less than one encryption sector, so there is
     // never a read-modify-write cycle

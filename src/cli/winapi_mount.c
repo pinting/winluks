@@ -296,18 +296,37 @@ void wl_notify_remove_pending(WCHAR letter) {
     SendMessageTimeoutW(HWND_BROADCAST, WM_DEVICECHANGE, DBT_DEVICEREMOVEPENDING, (LPARAM)&dbv, SMTO_ABORTIFHUNG, 1000, &r);
 }
 
-/* Windows' fast startup is in effect: HiberbootEnabled (on unless set to 0) and hibernation
- * available. The driver refuses opens then; this is the same rule, for a better message. */
-bool wl_fast_startup_on(void) {
+/* Windows can hibernate (which fast startup needs as well). The driver refuses opens then;
+ * this is the same rule, for a better message. */
+bool wl_hibernation_on(void) {
     SYSTEM_POWER_CAPABILITIES caps;
-    DWORD v = 1, len = sizeof(v);
-
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", L"HiberbootEnabled",
-                     RRF_RT_REG_DWORD, NULL, &v, &len) == ERROR_SUCCESS && v == 0)
-        return false;
 
     if (CallNtPowerInformation(SystemPowerCapabilities, NULL, 0, &caps, sizeof(caps)) != 0)
         return true;
 
     return caps.SystemS4 && caps.HiberFilePresent;
+}
+
+/* The open disk (or partition) is a USB or removable one, and this installation doesn't open
+ * containers on those. The driver's rule (volume.c), for a message before the passphrase. */
+bool wl_removable_refused(HANDLE h) {
+    STORAGE_PROPERTY_QUERY q;
+    STORAGE_HOTPLUG_INFO hp;
+    STORAGE_DEVICE_DESCRIPTOR dd;
+    DWORD v = 0, len = sizeof(v), ret;
+
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\" WINLUKS_SERVICE_NAME L"\\Parameters",
+                     L"" WINLUKS_ALLOW_REMOVABLE, RRF_RT_REG_DWORD, NULL, &v, &len) == ERROR_SUCCESS && v != 0)
+        return false;
+
+    if (DeviceIoControl(h, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0, &hp, sizeof(hp), &ret, NULL) && ret >= sizeof(hp) &&
+        (hp.MediaRemovable || hp.DeviceHotplug))
+        return true;
+
+    memset(&q, 0, sizeof(q));
+    q.PropertyId = StorageDeviceProperty;
+    q.QueryType = PropertyStandardQuery;
+    return DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), &dd, sizeof(dd), &ret, NULL) &&
+           ret >= FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength) &&
+           (dd.BusType == BusTypeUsb || dd.BusType == BusType1394);
 }

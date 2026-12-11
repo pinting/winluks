@@ -56,6 +56,7 @@ From an elevated prompt:
 
 ```
 winluks install [winluks.sys]        install the driver (demand start)
+    --allow-removable                allow containers on USB and removable disks
 winluks list [--json]                disks and partitions, marking LUKS containers
 winluks dump <device>                header details
 winluks open <device> [options]      unlock
@@ -89,8 +90,15 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 
 * The volume key stays in kernel memory while a container is open, so a crash dump taken
   during that time can contain it.
-* When hibernation is enabled, `open` refuses to run while fast startup is on and every
-  volume is closed before Windows sleeps, hibernates or shuts down. Closing wipes the key
+* `open` refuses containers on USB and other removable disks unless WinLUKS was installed
+  with `install.bat --allow-removable` (or `winluks install --allow-removable`): pulling a
+  disk out while a file system on it is mounted loses what hasn't been written yet. Each
+  install decides anew; installing again without the option refuses them again. If you allow
+  them, always close the container before you unplug the disk.
+* `open` refuses to run while hibernation is on, and with it fast startup, which needs
+  hibernation; nothing overrides this. Turn both off with `powercfg /h off`. If hibernation is
+  turned on while a container is open, every volume is closed before Windows sleeps,
+  hibernates or shuts down. Closing wipes the key
   and every copy the driver can reach: the cipher runs at `DISPATCH_LEVEL` in short chunks
   so Windows never saves its XMM registers (which hold round keys) anywhere but the current
   stack, and that stack is zeroed afterwards (the YMM registers of the VAES cipher are
@@ -137,8 +145,8 @@ Copy the contents of `dist/` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `
    shutdown /r /t 0
    ```
 
-5. Turn off Fast Startup (Control Panel > Power Options > Choose what the power buttons do)
-   or hibernation as a whole (`powercfg /h off`); `open` refuses to run while Fast Startup is on.
+5. Turn off hibernation and Fast Startup (`powercfg /h off` turns off both); `open` refuses
+   to run while hibernation is on.
 6. Optionally exclude the install folder from Microsoft Defender so it doesn't quarantine the
    freshly built binaries: `Add-MpPreference -ExclusionPath C:\opt\bin` (PowerShell).
 7. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
@@ -147,6 +155,9 @@ Copy the contents of `dist/` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `
    ```
    install.bat
    ```
+
+   To open containers on USB and removable disks too, run `install.bat --allow-removable`
+   (see Limitations).
 
    This copies `winluks.sys`, `winluks.exe`, `winlukstray.exe`, and `uninstall-winluks.bat`
    to `C:\opt\bin`, installs and starts the demand-start kernel driver (no reboot needed),

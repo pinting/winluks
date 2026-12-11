@@ -92,7 +92,7 @@ bool wl_hibernation_possible(void) {
 }
 
 // Reads a REG_DWORD; false if it isn't there (or isn't a DWORD). No pool allocations.
-static bool read_dword(const WCHAR* key, const WCHAR* value, ULONG* out) {
+bool wl_read_dword(const WCHAR* key, const WCHAR* value, ULONG* out) {
     UNICODE_STRING us;
     OBJECT_ATTRIBUTES oa;
     HANDLE h;
@@ -119,18 +119,6 @@ static bool read_dword(const WCHAR* key, const WCHAR* value, ULONG* out) {
 
     *out = *(ULONG*)u.kvpi.Data;
     return true;
-}
-
-// Fast startup ("hybrid shutdown") is in effect: shutting down would hibernate the kernel.
-bool wl_fast_startup_on(void) {
-    ULONG v = 0;
-
-    // Windows' default is on: a missing value counts as on
-    if (read_dword(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", L"HiberbootEnabled", &v) &&
-        v == 0)
-        return false;
-
-    return wl_hibernation_possible();
 }
 
 _Function_class_(IO_WORKITEM_ROUTINE)
