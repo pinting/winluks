@@ -111,16 +111,42 @@ static NTSTATUS dead_status(wl_volume* vol, PIRP Irp) {
 }
 
 /* The status of a request the lower device has answered, for the file system's IRP.
- * STATUS_VERIFY_REQUIRED (a USB disk's answer just before its removal is announced, or a card
- * reader's after its card was changed) is about the lower device: passed on as it is, the file
- * system would verify that one, or ours in a state we know nothing of, and may never let go.
- * Nobody verifies the lower device, and the medium in it may be another one by now. */
+ * STATUS_VERIFY_REQUIRED is about the lower device: passed on as it is, the file system would
+ * verify that one, or ours in a state we know nothing of, and may never let go. Such a request
+ * waits for a worker to verify the medium (hold_irp); one that gets here can't, or overrides
+ * the check and is refused all the same: the medium is taken for lost. */
 static NTSTATUS lower_status(wl_volume* vol, PIRP Irp, NTSTATUS Status) {
     if (Status != STATUS_VERIFY_REQUIRED)
         return Status;
 
     wl_medium_lost(vol);
     return dead_status(vol, Irp);
+}
+
+/* A request that the lower device answered with STATUS_VERIFY_REQUIRED (so it did nothing)
+ * waits until a worker has verified the medium: then it's sent again, or fails like all the
+ * others if the medium isn't there any more. Returns false if it can't: the volume is closed
+ * already (dead_status says the same), or its medium can't be told from another.
+ * At up to DISPATCH_LEVEL. The request keeps its rundown reference. */
+static bool hold_irp(wl_volume* vol, PIRP Irp) {
+    bool held = false, wake = false;
+    KIRQL irql;
+
+    if (vol->detached_header || (IoGetCurrentIrpStackLocation(Irp)->Flags & SL_OVERRIDE_VERIFY_VOLUME))
+        return false;
+
+    KeAcquireSpinLock(&vol->queue_lock, &irql);
+    if (vol->state != WINLUKS_STATE_DEAD) {
+        InsertTailList(&vol->held, &Irp->Tail.Overlay.ListEntry);
+        wake = !vol->verify_wanted;
+        vol->verify_wanted = true;
+        held = true;
+    }
+    KeReleaseSpinLock(&vol->queue_lock, irql);
+
+    if (wake)
+        KeReleaseSemaphore(&vol->queue_sem, IO_NO_INCREMENT, 1, false);
+    return held;
 }
 
 static void queue_irp(wl_volume* vol, PIRP Irp, PVOID work) {
@@ -142,6 +168,8 @@ static void queue_irp(wl_volume* vol, PIRP Irp, PVOID work) {
 static void finish_irp(wl_volume* vol, PIRP Irp, NTSTATUS Status, ULONG_PTR info) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
+    if (Status == STATUS_VERIFY_REQUIRED && hold_irp(vol, Irp))
+        return;
     Status = lower_status(vol, Irp, Status);
 
     if (NT_SUCCESS(Status)) {
@@ -191,7 +219,8 @@ static NTSTATUS __stdcall slot_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
             LOG("volume %lu: short transfer: %Iu of %lu bytes at %I64x\n", sp->vol->number, s->iosb.Information,
                 s->length, s->offset);
             Status = STATUS_UNEXPECTED_IO_ERROR;
-        } else if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST)
+        } else if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST &&
+                   Status != STATUS_VERIFY_REQUIRED)
             LOG("volume %lu: lower I/O (major %u) at %I64x+%lx failed: %08lx\n", sp->vol->number, IRP_MJ_WRITE,
                 s->offset, s->length, Status);
         s->split = NULL;
@@ -289,7 +318,9 @@ static NTSTATUS slot_wait(wl_volume* vol, wl_slot* s, UCHAR major) {
         Status = STATUS_UNEXPECTED_IO_ERROR;
     }
 
-    if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST)
+    if (Status == STATUS_VERIFY_REQUIRED)   // the request was this thread's: the device left its name there
+        InterlockedExchangePointer((PVOID*)&vol->verify_dev, IoGetDeviceToVerify(PsGetCurrentThread()));
+    else if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST)
         LOG("volume %lu: lower I/O (major %u) at %I64x+%lx failed: %08lx\n", vol->number, major, s->offset, s->length, Status);
 
     return Status;
@@ -531,6 +562,47 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
     finish_irp(vol, Irp, Status, info);
 }
 
+/* Verifies the medium for the requests held; they go to the workers again if it's the same:
+ * also those that are held meanwhile. (If it was changed once more after that, the device
+ * refuses them again.) */
+static void verify_medium(wl_volume* vol) {
+    bool same = vol->state != WINLUKS_STATE_DEAD && wl_same_medium(vol);
+    LIST_ENTRY list;
+    LONG n = 0;
+    KIRQL irql;
+
+    // from here on none is held any more; the requests held have rundown references
+    if (!same)
+        wl_medium_lost(vol);
+
+    InitializeListHead(&list);
+    KeAcquireSpinLock(&vol->queue_lock, &irql);
+    while (!IsListEmpty(&vol->held)) {
+        LIST_ENTRY* le = RemoveHeadList(&vol->held);
+        PIRP Irp = CONTAINING_RECORD(le, IRP, Tail.Overlay.ListEntry);
+        UCHAR major = IoGetCurrentIrpStackLocation(Irp)->MajorFunction;
+
+        Irp->Tail.Overlay.DriverContext[0] = major == IRP_MJ_WRITE  ? WORK_WRITE
+                                             : major == IRP_MJ_READ ? WORK_READ_FALLBACK
+                                                                    : WORK_FLUSH_FALLBACK;
+        InsertTailList(same ? &vol->queue : &list, le);
+        n++;
+    }
+    vol->verify_wanted = vol->verifying = false;
+    KeReleaseSpinLock(&vol->queue_lock, irql);
+
+    if (same) {
+        if (n)
+            KeReleaseSemaphore(&vol->queue_sem, IO_NO_INCREMENT, n, false);
+        return;
+    }
+    while (!IsListEmpty(&list)) {
+        PIRP Irp = CONTAINING_RECORD(RemoveHeadList(&list), IRP, Tail.Overlay.ListEntry);
+
+        finish_irp(vol, Irp, dead_status(vol, Irp), 0);
+    }
+}
+
 _Function_class_(KSTART_ROUTINE)
 static void __stdcall worker_thread(void* context) {
     wl_worker* w = context;
@@ -543,6 +615,13 @@ static void __stdcall worker_thread(void* context) {
         KeWaitForSingleObject(&vol->queue_sem, Executive, KernelMode, false, NULL);
 
         KeAcquireSpinLock(&vol->queue_lock, &irql);
+
+        if (vol->verify_wanted && !vol->verifying) {
+            vol->verifying = true;
+            KeReleaseSpinLock(&vol->queue_lock, irql);
+            verify_medium(vol);
+            continue;
+        }
 
         if (IsListEmpty(&vol->quick) && IsListEmpty(&vol->pieces) && IsListEmpty(&vol->queue)) {
             bool quit = vol->quit != 0;
@@ -680,6 +759,7 @@ NTSTATUS wl_start_workers(wl_volume* vol) {
     InitializeListHead(&vol->queue);
     InitializeListHead(&vol->quick);
     InitializeListHead(&vol->pieces);
+    InitializeListHead(&vol->held);
     KeInitializeSemaphore(&vol->queue_sem, 0, MAXLONG);
     vol->quit = 0;
     vol->num_workers = 0;
@@ -803,7 +883,8 @@ static NTSTATUS __stdcall fast_write_done(PDEVICE_OBJECT DeviceObject, PIRP Lowe
         Status = STATUS_UNEXPECTED_IO_ERROR;
     }
 
-    if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST)
+    if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST &&
+        Status != STATUS_VERIFY_REQUIRED)
         LOG("volume %lu: lower I/O (major %u) at %I64x+%lx failed: %08lx\n", vol->number, IRP_MJ_WRITE, off, len, Status);
 
     finish_irp(vol, orig, Status, NT_SUCCESS(Status) ? len : 0);
@@ -919,6 +1000,9 @@ static NTSTATUS __stdcall read_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
         Irp->IoStatus.Status = STATUS_UNEXPECTED_IO_ERROR;
     }
 
+    if (Irp->IoStatus.Status == STATUS_VERIFY_REQUIRED && hold_irp(vol, Irp))
+        return STATUS_MORE_PROCESSING_REQUIRED;
+
     Irp->IoStatus.Status = lower_status(vol, Irp, Irp->IoStatus.Status);
     Irp->IoStatus.Information = 0;
     InterlockedIncrement64(&vol->errors);
@@ -939,6 +1023,8 @@ static NTSTATUS __stdcall flush_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOI
 
     if (NT_SUCCESS(Irp->IoStatus.Status))
         InterlockedIncrement64(&vol->flushes);
+    else if (Irp->IoStatus.Status == STATUS_VERIFY_REQUIRED && hold_irp(vol, Irp))
+        return STATUS_MORE_PROCESSING_REQUIRED;
     else {
         Irp->IoStatus.Status = lower_status(vol, Irp, Irp->IoStatus.Status);
         InterlockedIncrement64(&vol->errors);
@@ -1332,7 +1418,9 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     else
         LOG("volume %lu: TRIM of %lu ranges failed on the underlying device: %08lx\n", vol->number, m, Status);
 
-    Status = lower_status(vol, Irp, Status);
+    // TRIM is advisory: the next read or write has the medium verified
+    if (Status == STATUS_VERIFY_REQUIRED)
+        Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : STATUS_IO_DEVICE_ERROR;
 
     ExReleaseRundownProtection(&vol->rundown);
     ExFreePoolWithTag(out, WL_TAG);

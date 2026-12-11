@@ -186,6 +186,7 @@ struct _wl_volume {
     bool discards;
     bool removable;
     bool detached_header;
+    uint64_t header_offset;     // of the LUKS header it was opened with (the second one, say)
 
     WCHAR devname_buf[WINLUKS_MAX_DEVNAME];
     UNICODE_STRING devname;
@@ -196,6 +197,12 @@ struct _wl_volume {
     LIST_ENTRY queue;
     LIST_ENTRY quick;           // quick work (WORK_FAST_WRITE, WORK_FORWARD_READ): taken first
     LIST_ENTRY pieces;          // pieces of split writes (wl_piece): taken next
+    LIST_ENTRY held;            // requests that wait for the medium to be verified (io.c)
+    bool verify_wanted;         // a worker is to verify it
+    bool verifying;             // one is at it
+    PDEVICE_OBJECT verify_dev;  // the device that wanted it, of a worker's request
+    ULONG verify_burst;         // verifications in a row (volume.c)
+    ULONG64 verify_time;        // when the last one began
     KSEMAPHORE queue_sem;
     volatile LONG quit;
     ULONG turn;                 // dequeues so far (queue_lock): now and then the plain queue goes first
@@ -261,6 +268,7 @@ NTSTATUS wl_ioctl_close(PIRP Irp);
 NTSTATUS wl_ioctl_list(PIRP Irp);
 NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_callback);
 void wl_medium_lost(wl_volume* vol);
+bool wl_same_medium(wl_volume* vol);
 void wl_close_all(bool force);
 void wl_flush_all_lower(void);
 NTSTATUS wl_lower_ioctl(wl_volume* vol, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen, ULONG_PTR* ret_len);

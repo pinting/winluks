@@ -350,8 +350,8 @@ static bool queue_work(wl_volume* vol, bool teardown, bool unregister, PVOID not
     return true;
 }
 
-/* The lower device wants its medium verified: it's being removed, or the medium was changed.
- * Like a surprise removal: no request may reach it any more (it could be another medium).
+/* The lower device wanted its medium verified, and it's gone or another one (wl_same_medium).
+ * Like a surprise removal: no request may reach it any more.
  * Called at up to DISPATCH_LEVEL by a request in flight, whose rundown reference keeps a
  * teardown from going past the point where it clears DO_VERIFY_VOLUME. */
 void wl_medium_lost(wl_volume* vol) {
@@ -874,6 +874,59 @@ static NTSTATUS check_not_foreign(wl_volume* vol) {
     return Status;
 }
 
+static ULONG64 now_ms(void) {
+    return KeQueryInterruptTime() / 10000;
+}
+
+/* The lower device wants its medium verified (STATUS_VERIFY_REQUIRED). Windows' disk driver
+ * says so of a removable disk, a USB stick say, whenever something went wrong that a change of
+ * the medium could explain: a request that timed out and the reset of the device after it are
+ * enough. So is the medium still the one the volume was opened on? If it is, its LUKS header
+ * is there, and the requests that were refused are sent again (io.c). What the file systems do
+ * for a volume of theirs, but this one is ours.
+ *
+ * A container with a detached header can't be told from another. Called by a worker, at
+ * PASSIVE_LEVEL; a request in flight keeps the volume from being freed. */
+bool wl_same_medium(wl_volume* vol) {
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    ULONG64 now = now_ms();
+    PDEVICE_OBJECT dev;
+
+    if (vol->detached_header)
+        return false;
+
+    // a device that wants it again and again doesn't get anywhere
+    vol->verify_burst = now - vol->verify_time > 1000 ? 1 : vol->verify_burst + 1;
+    vol->verify_time = now;
+    if (vol->verify_burst > 100) {
+        LOG("volume %lu: the underlying device wants its medium verified all the time\n", vol->number);
+        return false;
+    }
+
+    /* after a reset the device may need a moment; one that is being removed says so */
+    for (int tries = 0; tries < 12 && !vol->device_gone; tries++) {
+        Status = check_header(vol, vol->header_offset);
+        if (NT_SUCCESS(Status) || Status == STATUS_UNRECOGNIZED_VOLUME || Status == STATUS_NO_SUCH_DEVICE ||
+            Status == STATUS_DEVICE_DOES_NOT_EXIST || Status == STATUS_DELETE_PENDING || Status == STATUS_DEVICE_REMOVED ||
+            Status == STATUS_DEVICE_NOT_CONNECTED || Status == STATUS_NO_MEDIA_IN_DEVICE)
+            break;
+        sleep_ms(250);
+    }
+    if (!NT_SUCCESS(Status) || vol->device_gone)
+        return false;
+
+    /* It is. The device that insists on it (DO_VERIFY_VOLUME) is told, as a file system does
+     * that has verified its volume: usually the one the name opened, on which RAW is mounted
+     * (lock_lower). Otherwise the one that refused a request. */
+    vol->lower_base->Flags &= ~DO_VERIFY_VOLUME;
+    dev = InterlockedExchangePointer((PVOID*)&vol->verify_dev, NULL);
+    if (dev)
+        dev->Flags &= ~DO_VERIFY_VOLUME;
+
+    LOG("volume %lu: the underlying device wanted its medium verified: it's the same one\n", vol->number);
+    return true;
+}
+
 static void query_lower(wl_volume* vol) {
     STORAGE_PROPERTY_QUERY q;
     STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR aad;
@@ -1173,6 +1226,7 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     vol->readonly = (req->flags & WINLUKS_OPEN_READONLY) != 0;
     vol->discards = (req->flags & WINLUKS_OPEN_ALLOW_DISCARDS) != 0;
     vol->detached_header = (req->flags & WINLUKS_OPEN_DETACHED_HEADER) != 0;
+    vol->header_offset = req->header_offset;
     vol->hw_aes = wl.hw_aes;
     RtlCopyMemory(vol->unique_id, "WINLUKS:", 8);
     RtlCopyMemory(vol->unique_id + 8, vol->uuid, 16);
@@ -1239,7 +1293,7 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     }
 
     if (!vol->detached_header)
-        Status = check_header(vol, req->header_offset);
+        Status = check_header(vol, vol->header_offset);
     else
         Status = check_not_foreign(vol);
     if (!NT_SUCCESS(Status))
