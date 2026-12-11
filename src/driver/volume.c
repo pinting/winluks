@@ -500,6 +500,72 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h, bool* stuck) 
     return STATUS_SUCCESS;
 }
 
+/* Nothing mounts on the volume any more (or may again: the close didn't go ahead). What PnP
+ * does to the volume of a device that is being removed; a file system that dismounts keeps it.
+ * VPB_LOCKED alone leaves gaps: it can be set only once the dismount is over, and a mount that
+ * follows a failed verification (IoVerifyVolume: the RAW file system takes any device) doesn't
+ * look at it. A mount on a device that is deleted keeps it for good, and Windows crashes when
+ * it shuts down (PopFlushVolumes finds the device in its list of volumes). */
+static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
+    KIRQL irql;
+
+    IoAcquireVpbSpinLock(&irql);
+    if (devobj->Vpb) {
+        if (forbid)
+            devobj->Vpb->Flags |= VPB_REMOVE_PENDING;
+        else
+            devobj->Vpb->Flags &= ~VPB_REMOVE_PENDING;
+    }
+    IoReleaseVpbSpinLock(irql);
+}
+
+/* The last thing before the device is deleted: nothing is mounted on it, unless the file
+ * system won't let go, and nothing will be. The I/O manager mounts and verifies with the
+ * DeviceLock held: waits out the one that does so now, and keeps others away until the device
+ * is deleted (end_mounts_done). *h: the handle of the dismount. Returns whether it has the lock. */
+static bool end_mounts(wl_volume* vol, HANDLE* h) {
+    PDEVICE_OBJECT devobj = vol->devobj;
+
+    for (int tries = 0;; tries++) {
+        LARGE_INTEGER timeout;
+        bool locked, mounted;
+        HANDLE again;
+        KIRQL irql;
+
+        timeout.QuadPart = -10LL * 10000000;    // (it can't be held that long: nothing reaches the disk)
+        KeEnterCriticalRegion();
+        locked = KeWaitForSingleObject(&devobj->DeviceLock, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS;
+
+        forbid_mounts(devobj, true);
+        IoAcquireVpbSpinLock(&irql);
+        mounted = devobj->Vpb && (devobj->Vpb->Flags & VPB_MOUNTED);
+        IoReleaseVpbSpinLock(irql);
+
+        if (!mounted || tries == 3) {
+            if (mounted || !locked)
+                LOG("volume %lu: still mounted: %u, locked: %u\n", vol->number, mounted, locked);
+            return locked;
+        }
+
+        if (locked)
+            KeSetEvent(&devobj->DeviceLock, IO_NO_INCREMENT, FALSE);
+        KeLeaveCriticalRegion();
+
+        LOG("volume %lu: mounted again during the close\n", vol->number);
+        dismount_fs(vol, true, &again, NULL);
+        if (*h)
+            ZwClose(*h);
+        *h = again;
+        sleep_ms(100);
+    }
+}
+
+static void end_mounts_done(PDEVICE_OBJECT devobj, bool locked) {
+    if (locked)
+        KeSetEvent(&devobj->DeviceLock, IO_NO_INCREMENT, FALSE);
+    KeLeaveCriticalRegion();
+}
+
 static void free_volume_resources(wl_volume* vol) {
     wl_work* w = InterlockedExchangePointer(&vol->work, NULL);
 
@@ -588,6 +654,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     } else
         InterlockedCompareExchange(&vol->state, WINLUKS_STATE_CLOSING, WINLUKS_STATE_ACTIVE);
 
+    forbid_mounts(devobj, true);
     Status = dismount_fs(vol, force, &dismount_handle, &stuck);
     if (NT_SUCCESS(Status) && stuck && !device_gone) {
         /* The file system couldn't write what a dismount has to (the disk was pulled out
@@ -606,6 +673,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     }
     if (!NT_SUCCESS(Status)) {
         // still in use: back to normal service
+        forbid_mounts(devobj, false);
         if (!device_gone)
             InterlockedExchange(&vol->no_target_relation, 0);
         InterlockedCompareExchange(&vol->state, WINLUKS_STATE_ACTIVE, WINLUKS_STATE_CLOSING);
@@ -629,6 +697,8 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     ExWaitForRundownProtectionRelease(&vol->rundown);
 
+    locked = end_mounts(vol, &dismount_handle);
+
     /* The file system has verified the volume by now (dismount_fs opens it). Once the device is
      * deleted nobody can open it to do so any more, and what is left of the file system's cache
      * would be retried for as long as the flag is set. */
@@ -636,6 +706,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     // new opens fail with STATUS_NO_SUCH_DEVICE once the device is delete-pending
     IoDeleteDevice(devobj);
+    end_mounts_done(devobj, locked);
 
     if (dismount_handle)
         ZwClose(dismount_handle);
