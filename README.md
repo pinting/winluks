@@ -34,9 +34,9 @@ The driver (`winluks.sys`) creates a volume device for each unlocked container. 
 filter driver or part of the boot path and Windows only loads it when a container is
 opened. The tests are in [volume-drivers](https://github.com/pinting/volume-drivers).
 
-**NTFS vs. LUKS + ext4 on Samsung SSD 970 EVO Plus 1TB NVMe**
+**NTFS vs. LUKS + ext4 Samsung SSD 870 EVO 1TB SATA3**
 
-![Samsung SSD 970 EVO 1TB WinLUKS and WinExt4](screenshot.png)
+![Samsung SSD 870 EVO 1TB WinLUKS and WinExt4](screenshot.png)
 
 ## Supported
 
