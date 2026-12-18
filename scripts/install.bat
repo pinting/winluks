@@ -55,14 +55,20 @@ call :test_signing || exit /b 1
 echo Installing WinLUKS to %INSTALL_DIR%...
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 
+rem the tray goes, and its file is let go of before it is replaced: taskkill doesn't wait
 taskkill /F /IM winlukstray.exe >nul 2>&1
+for /L %%i in (1,1,20) do (
+    tasklist /FI "IMAGENAME eq winlukstray.exe" 2>nul | find /I "winlukstray.exe" >nul || goto :tray_gone
+    ping -n 2 127.0.0.1 >nul
+)
+:tray_gone
 
 if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
-    copy /Y "%SRC_DIR%winluks.sys" "%INSTALL_DIR%\winluks.sys" >nul || exit /b 1
-    copy /Y "%SRC_DIR%winluks.exe" "%INSTALL_DIR%\winluks.exe" >nul || exit /b 1
-    copy /Y "%SRC_DIR%winlukstray.exe" "%INSTALL_DIR%\winlukstray.exe" >nul || exit /b 1
+    call :copy_retry "%SRC_DIR%winluks.sys" "%INSTALL_DIR%\winluks.sys" || exit /b 1
+    call :copy_retry "%SRC_DIR%winluks.exe" "%INSTALL_DIR%\winluks.exe" || exit /b 1
+    call :copy_retry "%SRC_DIR%winlukstray.exe" "%INSTALL_DIR%\winlukstray.exe" || exit /b 1
 )
-copy /Y "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winluks.bat" >nul || exit /b 1
+call :copy_retry "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winluks.bat" || exit /b 1
 
 echo Installing WinLUKS driver...
 "%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.sys" %ALLOW_REMOVABLE%
@@ -128,3 +134,12 @@ if not errorlevel 1 (
     echo Turn it off, and fast startup with it: powercfg /h off
 )
 exit /b 0
+
+rem a copy over a file something hasn't let go of yet (a process exiting, a scan): tried for 10 s
+:copy_retry
+for /L %%i in (1,1,10) do (
+    copy /Y "%~1" "%~2" >nul 2>&1 && exit /b 0
+    ping -n 2 127.0.0.1 >nul
+)
+copy /Y "%~1" "%~2" >nul
+exit /b
