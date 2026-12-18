@@ -10,11 +10,6 @@
 >
 > Everything is provided as is, with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
-> As far as the law allows, the authors aren't liable for any damage or
-> loss that comes from using it, data loss included.
-> Not affiliated with or endorsed by any company mentioned here.
-
-![Opening a LUKS2 disk containing an ext4 file system on Windows with WinLUKS and WinExt4](screenshot.png)
 
 WinLUKS is the Windows counterpart of `cryptsetup open`. It opens Linux `cryptsetup` LUKS2
 and LUKS1 containers as ordinary Windows volumes, so NTFS, exFAT, FAT or any other
