@@ -154,6 +154,9 @@ Copy the contents of `dist` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `i
    to `C:\opt\bin`, installs and starts the demand-start kernel driver,
    adds `C:\opt\bin` to the system `PATH` if not already present, registers `winlukstray.exe`
    as a logon auto-start task (`WinLuksTray`) if not already present, and starts the tray icon.
+   Only administrators may change `C:\opt\bin` (the tray runs from it as administrator), nor
+   rename `C:\opt`: the installer sets that, and stops if it finds a file there that an
+   administrator didn't put there.
 
 7. Open a container from the system tray (`winlukstray.exe` — click the lock icon and pick a
    drive to enter its passphrase) or from an elevated prompt:
