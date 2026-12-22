@@ -97,6 +97,12 @@ if errorlevel 1 (
 ) else (
     echo %TASK_NAME% auto-start task already exists.
 )
+rem schtasks makes tasks that don't start on battery, end when the laptop is unplugged, and end after three days
+powershell -NoProfile -Command ^
+    "$t = Get-ScheduledTask -TaskName $env:TASK_NAME -ErrorAction Stop;" ^
+    "$t.Settings.DisallowStartIfOnBatteries = $false; $t.Settings.StopIfGoingOnBatteries = $false; $t.Settings.ExecutionTimeLimit = 'PT0S';" ^
+    "[void](Set-ScheduledTask -InputObject $t -ErrorAction Stop)"
+if errorlevel 1 echo Warning: the tray ends when this computer runs on battery.
 
 if not defined RESTART powershell -NoProfile -Command "Start-Process -FilePath (Join-Path $env:INSTALL_DIR 'winlukstray.exe')" >nul 2>&1
 call :check_hibernation "WinLUKS opens no containers"
