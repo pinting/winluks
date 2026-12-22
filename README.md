@@ -32,11 +32,19 @@ closed volume 1
 
 The driver (`winluks.sys`) creates a volume device for each unlocked container. It isn't a
 filter driver or part of the boot path and Windows only loads it when a container is
-opened. The tests are in [volume-drivers](https://github.com/pinting/volume-drivers).
+opened.
 
 **NTFS vs. LUKS + ext4 Samsung SSD 870 EVO 1TB SATA3**
 
 ![Samsung SSD 870 EVO 1TB WinLUKS and WinExt4](screenshot.png)
+
+## Tests and related drivers
+
+WinLUKS is developed and tested as part of [volume-drivers](https://github.com/pinting/volume-drivers): the tests are in
+that repository, not in this one. It also holds the other drivers:
+
+* [WinExt4](https://github.com/pinting/winext4) (`ext4`) reads and writes ext2, ext3 and ext4. A complete rewrite, based on Ext4Fsd.
+* [WinBtrfs](https://github.com/pinting/winbtrfs) (`btrfs`) reads and writes Btrfs. A fork of Mark Harmstone's WinBtrfs.
 
 ## Supported
 
