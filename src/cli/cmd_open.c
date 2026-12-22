@@ -76,6 +76,22 @@ static int assign_letter(const WCHAR* devname, const open_opts* o, WCHAR* assign
     return EXIT_OK;
 }
 
+// What the device starts with, if that is something else than a LUKS container (NULL: nothing we know)
+static const char* foreign_start(wl_reader* dev, const luks_header* hdr) {
+    static const uint8_t magic[6] = { 'L', 'U', 'K', 'S', 0xba, 0xbe };
+    uint8_t probe[LUKS_FOREIGN_PROBE_BYTES];
+    size_t len = dev->size < sizeof(probe) ? (size_t)(dev->size - dev->size % 512) : sizeof(probe);
+
+    if (len < 512 || wl_reader_read(dev, 0, probe, len))
+        return NULL;
+
+    // this container's own first header, damaged (even its UUID may be): the second one is there for that
+    if (hdr->version == 2 && hdr->secondary_valid && !hdr->primary_valid && !memcmp(probe, magic, 6))
+        return NULL;
+
+    return luks_foreign_signature(probe, len, dev->sector, dev->size, hdr->uuid);
+}
+
 int cmd_open(int argc, WCHAR** argv) {
     open_opts o;
     WCHAR nt_path[MAX_PATH];
@@ -190,15 +206,26 @@ int cmd_open(int argc, WCHAR** argv) {
      * partition table or a file system certainly isn't (disk numbers change when disks come
      * and go). The driver checks this too. */
     if (o.header && !_wgetenv(L"WINLUKS_TEST_SKIP_DEVICE_CHECK")) {
-        uint8_t probe[LUKS_FOREIGN_PROBE_BYTES];
-        size_t plen = dev.size < sizeof(probe) ? (size_t)(dev.size - dev.size % 512) : sizeof(probe);
-        const char* what;
+        const char* what = foreign_start(&dev, hdr);
 
-        if (plen >= 512 && wl_reader_read(&dev, 0, probe, plen) == 0 &&
-            (what = luks_foreign_signature(probe, plen, dev.sector, dev.size, hdr->uuid))) {
+        if (what) {
             fprintf(stderr, "winluks: %ls holds %s, not the data of this container: wrong device? (Disk numbers "
                     "change when disks are added or removed; PARTUUID=<partition GUID> names a GPT partition for good.)\n",
                     o.device, what);
+            r = EXIT_UNSUPPORTED;
+            goto end;
+        }
+    }
+
+    /* Only the second copy of a LUKS2 header is good. Either the first one is damaged, or the disk was
+     * formatted with something that left the second one alone (exFAT does): opening the old container
+     * then, and writing to it, would destroy what is there now. */
+    if (!o.header && hdr->version == 2 && !hdr->primary_valid) {
+        const char* what = foreign_start(&dev, hdr);
+
+        if (what) {
+            fprintf(stderr, "winluks: %ls holds %s now; of the LUKS container that was there before only the second copy of "
+                    "the header is left\n", o.device, what);
             r = EXIT_UNSUPPORTED;
             goto end;
         }

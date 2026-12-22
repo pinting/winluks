@@ -11,7 +11,7 @@ void cli_usage(void) {
     fprintf(stderr,
             "WinLUKS - open Linux LUKS1/LUKS2 containers as Windows volumes\n"
             "\n"
-            "cli_usage:\n"
+            "usage:\n"
             "  winluks list [--json]                 list disks and partitions, marking LUKS containers\n"
             "  winluks status [--json]               show open containers\n"
             "  winluks dump <device>                 show a container's header\n"
@@ -37,7 +37,7 @@ void cli_usage(void) {
             "<device>: diskNpM (partition M of disk N), diskN (whole disk), \\\\.\\PhysicalDriveN,\n"
             "          UUID=<luks uuid>, PARTUUID=<GPT partition GUID> or an NT device path.\n"
             "          Disk numbers change when disks are added or removed: UUID= and PARTUUID= don't.\n"
-            "exit codes: 0 ok, 1 cli_usage, 2 wrong passphrase, 3 unsupported, 4 busy, 5 other error\n");
+            "exit codes: 0 ok, 1 usage, 2 wrong passphrase, 3 unsupported, 4 busy, 5 other error\n");
 }
 
 
