@@ -96,13 +96,13 @@ static void probe_luks(wl_device* d) {
 
 static DWORD add_device(wl_device** devs, size_t* n, size_t* cap, const wl_device* d) {
     if (*n == *cap) {
-        wl_device* t;
+        size_t more = *cap ? *cap * 2 : 16;
+        wl_device* t = realloc(*devs, more * sizeof(wl_device));
 
-        *cap = *cap ? *cap * 2 : 16;
-        t = realloc(*devs, *cap * sizeof(wl_device));
         if (!t)
             return ERROR_OUTOFMEMORY;
         *devs = t;
+        *cap = more;
     }
 
     (*devs)[(*n)++] = *d;

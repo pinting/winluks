@@ -273,7 +273,6 @@ bool wl_same_medium(wl_volume* vol);
 void wl_close_all(bool force);
 void wl_flush_all_lower(void);
 NTSTATUS wl_lower_ioctl(wl_volume* vol, ULONG code, void* in, ULONG inlen, void* out, ULONG outlen, ULONG_PTR* ret_len);
-NTSTATUS wl_lower_sync_io(wl_volume* vol, UCHAR major, uint64_t offset, ULONG length, PMDL mdl, PIRP irp, UCHAR sl_flags);
 NTSTATUS wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only);
 
 // io.c
