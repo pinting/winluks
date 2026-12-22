@@ -1662,7 +1662,11 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
  * a PnP device, so we name the underlying device's PDO. Handle-based device notifications
  * (RegisterDeviceNotification on a handle to a file on our volume, as Explorer does) and
  * the file system's volume events (FsRtlNotifyVolumeEvent: lock, dismount, ...) go there:
- * Explorer lets go of the drive when it's locked for closing or the disk is removed. */
+ * Explorer lets go of the drive when it's locked for closing or the disk is removed.
+ * Only for a file: attaching a virtual disk (VHDX) kept on our volume, Windows' vhdmp.sys asks
+ * without one, and never gives the reference back. With an ordinary volume that's an object of
+ * the volume manager; here it would be the disk itself, whose driver then couldn't unload after
+ * the disk's removal: no NVMe disk started again until the next boot. */
 static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
     PDEVICE_OBJECT top;
     PIRP Irp2;
@@ -1671,8 +1675,8 @@ static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
     IO_STATUS_BLOCK iosb;
     NTSTATUS Status;
 
-    if (vol->state == WINLUKS_STATE_DEAD || vol->no_target_relation || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !ExAcquireRundownProtection(&vol->rundown)) {
+    if (vol->state == WINLUKS_STATE_DEAD || vol->no_target_relation || !IoGetCurrentIrpStackLocation(Irp)->FileObject ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL || !ExAcquireRundownProtection(&vol->rundown)) {
         Status = Irp->IoStatus.Status;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return Status;
