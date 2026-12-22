@@ -21,8 +21,9 @@ static bool parse_string(const char** p, char* out, size_t cap) {
     while (**p && **p != '"') {
         unsigned char c = (unsigned char)*(*p)++;
         if (c == '\\') {
-            char esc = *(*p)++;
+            char esc = **p;
             if (!esc) return false;
+            (*p)++;
             switch (esc) {
                 case '"':  c = '"';  break;
                 case '\\': c = '\\'; break;
@@ -35,11 +36,12 @@ static bool parse_string(const char** p, char* out, size_t cap) {
                 case 'u': {
                     unsigned v = 0;
                     for (int i = 0; i < 4; i++) {
-                        char h = *(*p)++;
+                        char h = **p;
                         if (h >= '0' && h <= '9') v = (v << 4) | (unsigned)(h - '0');
                         else if (h >= 'a' && h <= 'f') v = (v << 4) | (unsigned)(h - 'a' + 10);
                         else if (h >= 'A' && h <= 'F') v = (v << 4) | (unsigned)(h - 'A' + 10);
                         else return false;
+                        (*p)++;
                     }
                     c = (v < 0x80) ? (unsigned char)v : '?';
                     break;

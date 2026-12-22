@@ -97,6 +97,8 @@ bool tray_run_winluks(const WCHAR* exe, const WCHAR* args, const char* stdin_dat
             break;
     }
     if (out && out_cap) out[pos] = 0;
+    // more than fits: winluks.exe mustn't wait for somebody to read the rest
+    CloseHandle(out_r); out_r = NULL;
 
     if (err_r && err_out && err_cap > 1) {
         while (ReadFile(err_r, err_out + epos, (DWORD)(err_cap - 1 - epos), &got, NULL) && got > 0) {
@@ -105,6 +107,7 @@ bool tray_run_winluks(const WCHAR* exe, const WCHAR* args, const char* stdin_dat
                 break;
         }
         err_out[epos] = 0;
+        CloseHandle(err_r); err_r = NULL;
     }
 
     WaitForSingleObject(pi.hProcess, INFINITE);

@@ -140,24 +140,27 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_COMMAND: {
             UINT id = LOWORD(wParam);
+            tray_drive d;   // a copy: a click on the icon while a dialog is open lists the drives again
             if (id == ID_EXIT) {
                 DestroyWindow(hwnd);
                 return 0;
             }
             if (id >= ID_UNLOCK_BASE && id < ID_UNLOCK_BASE + (UINT)g_num_drives) {
-                tray_do_unlock(g_inst, g_winluks_exe, &g_nid, &g_drives[id - ID_UNLOCK_BASE]);
+                d = g_drives[id - ID_UNLOCK_BASE];
+                tray_do_unlock(g_inst, g_winluks_exe, &g_nid, &d);
                 return 0;
             }
             if (id >= ID_OPEN_BASE && id < ID_OPEN_BASE + (UINT)g_num_drives) {
-                const tray_drive* d = &g_drives[id - ID_OPEN_BASE];
-                if (d->letter) {
-                    WCHAR root[4] = { d->letter, L':', L'\\', 0 };
+                d = g_drives[id - ID_OPEN_BASE];
+                if (d.letter) {
+                    WCHAR root[4] = { d.letter, L':', L'\\', 0 };
                     ShellExecuteW(NULL, L"open", root, NULL, NULL, SW_SHOWNORMAL);
                 }
                 return 0;
             }
             if (id >= ID_LOCK_BASE && id < ID_LOCK_BASE + (UINT)g_num_drives) {
-                tray_do_lock(g_winluks_exe, &g_nid, &g_drives[id - ID_LOCK_BASE]);
+                d = g_drives[id - ID_LOCK_BASE];
+                tray_do_lock(g_winluks_exe, &g_nid, &d);
                 return 0;
             }
             break;
