@@ -19,8 +19,9 @@
 extern "C" {
 #endif
 
-/* Bytes of the device's start to pass in: covers LBA 1 (the GPT header) with 4096-byte sectors. */
-#define LUKS_FOREIGN_PROBE_BYTES 8192
+/* Bytes of the device's start to pass in: a multiple of 4096 that covers Btrfs' superblock at
+ * 64 KiB: a Btrfs volume has nothing before it. */
+#define LUKS_FOREIGN_PROBE_BYTES 69632
 
 /* buf: the first len bytes of the device (len >= LUKS_FOREIGN_PROBE_BYTES unless the device is
  * smaller); sector: its logical sector size; dev_bytes: its size; uuid: the detached header's

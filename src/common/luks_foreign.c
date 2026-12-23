@@ -114,5 +114,17 @@ const char* luks_foreign_signature(const uint8_t* buf, size_t len, uint32_t sect
         le32(buf + 1024 + 4) != 0)
         return "an ext2/3/4 file system";
 
+    // the others Linux makes, by magics of at least four bytes: ciphertext doesn't have them by chance
+    if (len >= 65536 + 72 && same(buf + 65536 + 64, "_BHRfS_M", 8))
+        return "a Btrfs file system";
+    if (same(buf, "XFSB", 4))
+        return "an XFS file system";
+    if (len >= 1024 + 4 && le32(buf + 1024) == 0xf2f52010)
+        return "an F2FS file system";
+    if (len >= 1024 && same(buf + 512, "LABELONE", 8) && same(buf + 512 + 24, "LVM2 001", 8))
+        return "an LVM physical volume";
+    if (len >= 4096 && (same(buf + 4086, "SWAPSPACE2", 10) || same(buf + 4086, "SWAP-SPACE", 10)))
+        return "a Linux swap area";
+
     return NULL;
 }

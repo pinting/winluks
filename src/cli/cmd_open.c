@@ -79,7 +79,7 @@ static int assign_letter(const WCHAR* devname, const open_opts* o, WCHAR* assign
 // What the device starts with, if that is something else than a LUKS container (NULL: nothing we know)
 static const char* foreign_start(wl_reader* dev, const luks_header* hdr) {
     static const uint8_t magic[6] = { 'L', 'U', 'K', 'S', 0xba, 0xbe };
-    uint8_t probe[LUKS_FOREIGN_PROBE_BYTES];
+    static uint8_t probe[LUKS_FOREIGN_PROBE_BYTES];
     size_t len = dev->size < sizeof(probe) ? (size_t)(dev->size - dev->size % 512) : sizeof(probe);
 
     if (len < 512 || wl_reader_read(dev, 0, probe, len))
