@@ -109,7 +109,13 @@ bool tray_prompt_password(HINSTANCE inst, const WCHAR* prompt_text, WCHAR* out, 
     SetFocus(st.edit);
 
     MSG msg;
-    while (!st.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (!st.done) {
+        if (GetMessageW(&msg, NULL, 0, 0) <= 0) {
+            // "Exit" in the tray menu meanwhile: the main loop must see it too, or the process stays
+            DestroyWindow(dlg);
+            PostQuitMessage(0);
+            break;
+        }
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
