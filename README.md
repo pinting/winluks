@@ -38,7 +38,7 @@ opened.
 
 ![Samsung SSD 870 EVO 1TB WinLUKS and WinExt4](screenshot.png)
 
-## Tests and related drivers
+## Related project
 
 WinLUKS is developed and tested as part of [volume-drivers](https://github.com/pinting/volume-drivers): the tests are in
 that repository, not in this one. It also holds the other drivers:
