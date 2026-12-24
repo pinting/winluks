@@ -102,26 +102,26 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
   mounted loses what hasn't been written yet. `install.bat` keeps what is set unless told
   otherwise; `winluks install` refuses them again without `--allow-removable`. If you allow
   them, always close the container before you unplug the disk.
-* `open` refuses to run while hibernation is on, and with it fast startup, which needs
-  hibernation; nothing overrides this. Turn both off with `powercfg /h off`. If hibernation is
+* `open` refuses to run while hibernation is on. Fast startup needs hibernation, so it has to be
+  off, too. Nothing overrides this. Turn both off with `powercfg /h off`. If hibernation is
   turned on while a container is open, every volume is closed before Windows sleeps,
-  hibernates or shuts down. Closing wipes the key
-  and every copy the driver can reach: the cipher runs at `DISPATCH_LEVEL` in short chunks
-  so Windows never saves its XMM registers (which hold round keys) anywhere but the current
-  stack, and that stack is zeroed afterwards (the YMM registers of the VAES cipher are
-  cleared after every chunk). Test F12 searches the guest's RAM for the
-  key after hibernation and after a hybrid shutdown.
+  hibernates or shuts down.
+* Closing a container wipes the key and every copy the driver can reach. The cipher runs at
+  `DISPATCH_LEVEL` in short chunks, so Windows only ever saves its XMM registers (which hold round
+  keys) on the current stack. The driver zeroes that stack afterwards and clears the YMM registers
+  of the VAES cipher after every chunk. Test F12 searches the guest's RAM for the key after
+  hibernation and after a hybrid shutdown.
 * WinLUKS volumes do not support shadow copies or paging, hibernation and crash dump
   files.
 * `winluks.sys` can't be replaced while containers are open: `winluks install` (and
-  `install.bat`) stops the old driver when it can, and otherwise puts the new one in place
+  `install.bat`) stops the old driver when it can and otherwise puts the new one in place
   for the next restart and says so.
 * If a removable disk reports that its medium may have been changed (a USB stick that didn't
   answer for a while does so too), the volume stays open if the LUKS header it was opened with
-  is still there. Otherwise, and always with a detached header, it is closed at once, as if
-  the disk had been pulled out.
+  is still there. Otherwise it is closed at once, as if the disk had been pulled out. With a
+  detached header that always happens.
 * If a disk with NTFS or exFAT is pulled out while files are being written to it, Windows
-  doesn't always let go of the old volume. It is closed and its key wiped, and containers can
+  doesn't always let go of the old volume. It is closed, its key is wiped and containers can
   be opened as before, but the driver can't be stopped and started again (to update it, say)
   before the next restart. With ext4 this hasn't been seen.
 * Disk Management shows a whole-disk container as an uninitialized disk; initializing it
@@ -149,29 +149,30 @@ Copy the contents of `dist` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `i
    to run while hibernation is on.
 5. Optionally exclude the install folder from Microsoft Defender so it doesn't quarantine the
    freshly built binaries: `Add-MpPreference -ExclusionPath C:\opt\bin` (PowerShell).
-6. Run `install.bat` (double-click or run from a prompt — if not already elevated, it
-   automatically requests Administrator privileges via UAC):
+6. Run `install.bat` with a double click or from a prompt. If the prompt isn't elevated, it asks for
+   administrator rights:
 
    ```
    install.bat [--allow-removable | --no-removable]
    ```
 
    It asks whether to open containers on USB and other removable disks, too (see Limitations),
-   unless one of the flags says so. Enter means no, or over an existing installation what is set.
+   unless one of the flags says so. Enter means no. Over an existing installation, it keeps what is
+   set.
 
    It turns on test signing (`bcdedit /set testsigning on`) and, if it wasn't on yet, asks for
    a restart.
 
-   It copies `winluks.sys`, `winluks.exe`, `winlukstray.exe`, and `uninstall-winluks.bat`
+   It copies `winluks.sys`, `winluks.exe`, `winlukstray.exe` and `uninstall-winluks.bat`
    to `C:\opt\bin`, installs and starts the demand-start kernel driver,
    adds `C:\opt\bin` to the system `PATH` if not already present, registers `winlukstray.exe`
-   as a logon auto-start task (`WinLuksTray`) if not already present, and starts the tray icon.
-   Only administrators may change `C:\opt\bin` (the tray runs from it as administrator), nor
-   rename `C:\opt`: the installer sets that, and stops if it finds a file there that an
-   administrator didn't put there.
+   as a logon auto-start task (`WinLuksTray`) if not already present and starts the tray icon.
+   The installer lets only administrators change `C:\opt\bin` (the tray runs from it as
+   administrator) or rename `C:\opt`. It stops if it finds a file there that an administrator
+   didn't put there.
 
-7. Open a container from the system tray (`winlukstray.exe` — click the lock icon and pick a
-   drive to enter its passphrase) or from an elevated prompt:
+7. Open a container from the system tray (click the lock icon of `winlukstray.exe` and pick a drive
+   to enter its passphrase) or from an elevated prompt:
 
    ```
    winluks list
@@ -183,9 +184,9 @@ To open ext4 file systems inside containers, also install
 and gives it a drive letter.
 
 To uninstall, close every volume (`winluks close --all`) and run
-`C:\opt\bin\uninstall-winluks.bat` (or `uninstall.bat` from `dist` — it also auto-elevates
-via UAC). Turn test signing off again with `bcdedit /set testsigning off` once no test-signed
-driver is installed.
+`C:\opt\bin\uninstall-winluks.bat` (or `uninstall.bat` from `dist`), which also asks for
+administrator rights. Turn test signing off again with `bcdedit /set testsigning off` once no
+test-signed driver is installed.
 
 ## Licence
 
