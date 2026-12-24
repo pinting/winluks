@@ -38,13 +38,13 @@ opened.
 
 ![Samsung SSD 870 EVO 1TB WinLUKS and WinExt4](screenshot.png)
 
-## Related project
+## Related projects
 
 WinLUKS is developed and tested as part of [volume-drivers](https://github.com/pinting/volume-drivers): the tests are in
 that repository, not in this one. It also holds the other drivers:
 
 * [WinExt4](https://github.com/pinting/winext4) (`ext4`) reads and writes ext2, ext3 and ext4. A complete rewrite, based on Ext4Fsd.
-* [WinBtrfs](https://github.com/pinting/winbtrfs) (`btrfs`) reads and writes Btrfs. Mark Harmstone's WinBtrfs, with several parts reworked or rewritten.
+* [WinBtrfsFork](https://github.com/pinting/winbtrfsfork) (`btrfs`) reads and writes Btrfs. A fork of Mark Harmstone's WinBtrfs.
 
 ## Supported
 
@@ -132,6 +132,7 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 
 ```bash
 sudo apt-get install -y gcc-mingw-w64-x86-64 cmake ninja-build osslsigncode openssl
+
 make
 ```
 
