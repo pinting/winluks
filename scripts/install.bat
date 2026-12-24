@@ -11,11 +11,16 @@ if "%~1"=="" goto args_done
 if /I "%~1"=="--elevated" (
     set "ELEVATED=1"
 ) else if /I "%~1"=="--allow-removable" (
-    set "ALLOW_REMOVABLE=--allow-removable"
-    set "SELF_ARGS= --allow-removable"
+    set "ALLOW_REMOVABLE=1"
+    set "SELF_ARGS=%SELF_ARGS% --allow-removable"
+) else if /I "%~1"=="--no-removable" (
+    set "ALLOW_REMOVABLE=0"
+    set "SELF_ARGS=%SELF_ARGS% --no-removable"
 ) else (
-    echo Usage: install.bat [--allow-removable]
-    echo   --allow-removable   open containers on USB and removable disks, too
+    echo Usage: install.bat [--allow-removable ^| --no-removable]
+    echo   --allow-removable   open containers on USB and other removable disks, too
+    echo   --no-removable      refuse those
+    echo What is left out is asked for.
     exit /b 1
 )
 shift
@@ -50,6 +55,12 @@ for %%F in (winluks.sys winluks.exe winlukstray.exe uninstall.bat) do (
     )
 )
 
+rem what Enter means: what is set already
+set "DEFAULT_REMOVABLE=0"
+call :reg_dword DEFAULT_REMOVABLE "HKLM\SYSTEM\CurrentControlSet\Services\winluks\Parameters" AllowRemovable
+call :ask_removable %DEFAULT_REMOVABLE%
+set "REMOVABLE_FLAG="
+if "%ALLOW_REMOVABLE%"=="1" set "REMOVABLE_FLAG=--allow-removable"
 call :test_signing || exit /b 1
 
 echo Installing WinLUKS to %INSTALL_DIR%...
@@ -72,7 +83,7 @@ if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
 call :copy_retry "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winluks.bat" || exit /b 1
 
 echo Installing WinLUKS driver...
-"%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.sys" %ALLOW_REMOVABLE%
+"%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.sys" %REMOVABLE_FLAG%
 if errorlevel 1 (
     rem before the restart that brings test signing it installs, but can't start
     if not defined RESTART exit /b 1
@@ -108,6 +119,24 @@ if not defined RESTART powershell -NoProfile -Command "Start-Process -FilePath (
 call :check_hibernation "WinLUKS opens no containers"
 echo WinLUKS installation complete. Uninstaller saved to %INSTALL_DIR%\uninstall-winluks.bat
 if defined RESTART echo Restart Windows before opening containers.
+exit /b 0
+
+rem Sets ALLOW_REMOVABLE to 1 or 0; %1 is what Enter means.
+:ask_removable
+if defined ALLOW_REMOVABLE exit /b 0
+set "ALLOW_REMOVABLE=%~1"
+set "ANSWER="
+echo USB and other removable disks can lose data if they are pulled out without being removed safely.
+if "%~1"=="1" (set /p "ANSWER=Open containers on them, too? [Y/n]: ") else set /p "ANSWER=Open containers on them, too? [y/N]: "
+echo.
+if not defined ANSWER exit /b 0
+set ANSWER | findstr /I /R /X /C:"ANSWER=y" /C:"ANSWER=yes" >nul && set "ALLOW_REMOVABLE=1"
+set ANSWER | findstr /I /R /X /C:"ANSWER=n" /C:"ANSWER=no" >nul && set "ALLOW_REMOVABLE=0"
+exit /b 0
+
+rem Sets %1 to the number %3 of the registry key %2, if there is one.
+:reg_dword
+for /f "tokens=3" %%V in ('reg query "%~2" /v "%~3" 2^>nul ^| findstr /C:"REG_DWORD"') do set /a "%~1=%%V"
 exit /b 0
 
 rem Sets RESTART if Windows isn't running with test signing yet.

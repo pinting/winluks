@@ -44,7 +44,7 @@ WinLUKS is developed and tested as part of [volume-drivers](https://github.com/p
 that repository, not in this one. It also holds the other drivers:
 
 * [WinExt4](https://github.com/pinting/winext4) (`ext4`) reads and writes ext2, ext3 and ext4. A complete rewrite, based on Ext4Fsd.
-* [WinBtrfs](https://github.com/pinting/winbtrfs) (`btrfs`) reads and writes Btrfs. A fork of Mark Harmstone's WinBtrfs.
+* [WinBtrfs](https://github.com/pinting/winbtrfs) (`btrfs`) reads and writes Btrfs. Mark Harmstone's WinBtrfs, with several parts reworked or rewritten.
 
 ## Supported
 
@@ -98,9 +98,9 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * The volume key stays in kernel memory while a container is open, so a crash dump taken
   during that time can contain it.
 * `open` refuses containers on USB and other removable disks unless WinLUKS was installed
-  with `install.bat --allow-removable` (or `winluks install --allow-removable`): pulling a
-  disk out while a file system on it is mounted loses what hasn't been written yet. Each
-  install decides anew; installing again without the option refuses them again. If you allow
+  with them allowed (`install.bat` asks): pulling a disk out while a file system on it is
+  mounted loses what hasn't been written yet. `install.bat` keeps what is set unless told
+  otherwise; `winluks install` refuses them again without `--allow-removable`. If you allow
   them, always close the container before you unplug the disk.
 * `open` refuses to run while hibernation is on, and with it fast startup, which needs
   hibernation; nothing overrides this. Turn both off with `powercfg /h off`. If hibernation is
@@ -153,11 +153,11 @@ Copy the contents of `dist` (`winluks.sys`, `winluks.exe`, `winlukstray.exe`, `i
    automatically requests Administrator privileges via UAC):
 
    ```
-   install.bat
+   install.bat [--allow-removable | --no-removable]
    ```
 
-   To open containers on USB and removable disks too, run `install.bat --allow-removable`
-   (see Limitations).
+   It asks whether to open containers on USB and other removable disks, too (see Limitations),
+   unless one of the flags says so. Enter means no, or over an existing installation what is set.
 
    It turns on test signing (`bcdedit /set testsigning on`) and, if it wasn't on yet, asks for
    a restart.
