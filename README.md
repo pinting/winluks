@@ -61,7 +61,7 @@ From an elevated prompt:
 
 ```
 winluks install [winluks.sys]        install the driver (demand start)
-    --allow-removable                allow containers on USB and removable disks
+    --allow-removable                allow containers on USB and other removable disks (refused without it)
 winluks list [--json]                disks and partitions, marking LUKS containers
 winluks dump <device>                header details
 winluks open <device> [options]      unlock
@@ -93,9 +93,10 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 
 * The volume key is in kernel memory while a container is open. A crash dump taken during that time
   can contain it. Closing a container wipes the key and every copy the driver can reach.
-* `open` refuses containers on USB and other removable disks unless you allow them when installing.
-  Pulling out a disk loses what isn't written yet. Always close the container before you unplug the
-  disk.
+* `open` refuses containers on USB and other removable disks unless you allow them with
+  `--allow-removable` when installing. To change that later, run `install.bat` again with
+  `--allow-removable` or `--no-removable`. Pulling out a disk loses what isn't written yet. Always
+  close the container before you unplug the disk.
 * `open` refuses to run while hibernation is on. Turn off hibernation and Fast Startup with
   `powercfg /h off`. If you turn hibernation on while a container is open, every volume is closed
   before Windows sleeps, hibernates or shuts down.
