@@ -30,27 +30,39 @@ static void forward_read(wl_volume* vol, PIRP Irp);
  * Crypto
  * ------------------------------------------------------------------------ */
 
-/* Round keys live in XMM registers while the cipher runs, and the kernel copies registers
- * to memory behind our back: an interrupt saves XMM0-5 in its trap frame on the current
- * stack, and if the interrupted code ran below DISPATCH_LEVEL, the DPC and thread
- * dispatching on the way out saves XMM6-15 as well, in frames of its own that no wipe of
- * ours reaches (F12 found such copies after S4). So the cipher runs at DISPATCH_LEVEL, in
- * chunks short enough for that (64 KiB of AES-NI: ~15 us; the software cipher is ~10x
- * slower), and only the trap frames on the current stack remain: the callers burn those,
- * the workers when they exit, the others right after (borrowed_crypt, the open). */
+/* Round keys live in XMM registers while AES-NI runs, and the kernel copies registers to memory behind our back when an
+ * interrupt comes: XMM0-5 into a trap frame, the others if it switches threads on the way out. At DISPATCH_LEVEL only the
+ * trap frame remains, and the callers burn their stack. That wasn't enough: once in about 80 closes L14 still found a piece
+ * of the key where a trap frame has XMM0-5, at a place no burn had reached (F12 did after a hybrid shutdown). So no
+ * interrupt comes while AES-NI has keys in registers, in pieces of 8 KiB (measured: 1 us for XTS, 6 us for CBC, which can't
+ * be done in parallel). The registers are cleared before interrupts are allowed again.
+ *
+ * The software cipher (processors without AES-NI) needs 150 to 400 us for as little as 4 KiB, much too long without
+ * interrupts: it runs at DISPATCH_LEVEL, and an interrupt can leave parts of its registers in memory.
+ *
+ * What the ciphers leave on the stack the callers burn: the workers when they exit, the others right after
+ * (borrowed_crypt, the open). */
 void wl_crypt_iv(wl_volume* vol, bool encrypt, uint64_t iv, const uint8_t* in, uint8_t* out, ULONG len, bool hw) {
-    ULONG chunk = hw ? 64 * 1024 : 8 * 1024;
-
     while (len) {
-        ULONG n = min(len, chunk);
-        KIRQL irql;
-        bool raise = KeGetCurrentIrql() < DISPATCH_LEVEL;
+        ULONG n = min(len, 8 * 1024); // (a multiple of any sector size)
 
-        if (raise)
-            KeRaiseIrql(DISPATCH_LEVEL, &irql);
-        luks_crypto_crypt(vol->crypto, encrypt, iv, vol->iv32, in, out, n, hw);
-        if (raise)
-            KeLowerIrql(irql);
+        if (hw) {
+            bool on = wl_stop_interrupts();
+
+            luks_crypto_crypt(vol->crypto, encrypt, iv, vol->iv32, in, out, n, true);
+            wl_allow_interrupts(on);
+        } else {
+            KIRQL irql = KeGetCurrentIrql();
+
+            if (irql < DISPATCH_LEVEL)
+                KeRaiseIrql(DISPATCH_LEVEL, &irql);
+
+            luks_crypto_crypt(vol->crypto, encrypt, iv, vol->iv32, in, out, n, false);
+
+            if (irql < DISPATCH_LEVEL)
+                KeLowerIrql(irql);
+        }
+
         iv += n >> 9;
         in += n;
         out += n;
@@ -74,8 +86,8 @@ void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t*
 
 /* AES-NI on a stack the driver doesn't own (the requester's thread for fast writes, a
  * DPC's or any thread's for reads decrypted in their completion routine), extended state
- * saved by the caller. Such a thread lives on (the lazy writer, a system worker), so the
- * trap frames that interrupts left below are zeroed right away (the caller made sure
+ * saved by the caller. Such a thread lives on (the lazy writer, a system worker), so what
+ * the cipher left on the stack is zeroed right away (the caller made sure
  * WL_BORROWED_STACK_MIN of stack is left). */
 static void borrowed_crypt(wl_volume* vol, bool encrypt, uint64_t iv, const uint8_t* in, uint8_t* out, ULONG len) {
     wl_crypt_iv(vol, encrypt, iv, in, out, len, true);

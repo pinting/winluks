@@ -1448,13 +1448,12 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     }
 
     {
-        // the key schedule at DISPATCH_LEVEL too, for the reason wl_crypt_iv gives
-        KIRQL irql;
+        // no interrupts during the key schedule either, for the reason wl_crypt_iv gives
+        bool on = wl_stop_interrupts();
         int r;
 
-        KeRaiseIrql(DISPATCH_LEVEL, &irql);
         r = luks_crypto_init(vol->crypto, LUKS_CIPHER_AES, req->mode, req->sector_size, req->key, req->key_len);
-        KeLowerIrql(irql);
+        wl_allow_interrupts(on);
 
         if (r != LUKS_CRYPTO_OK) {
             Status = STATUS_INVALID_PARAMETER;

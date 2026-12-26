@@ -281,3 +281,18 @@ void wl_stop_workers(wl_volume* vol);
 NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp);
 void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t* in, uint8_t* out, ULONG len);
 void wl_crypt_iv(wl_volume* vol, bool encrypt, uint64_t iv, const uint8_t* in, uint8_t* out, ULONG len, bool hw);
+
+// Only for a few microseconds, with code and data that are in memory. Returns what wl_allow_interrupts needs.
+static __inline bool wl_stop_interrupts(void) {
+    uint64_t flags;
+
+    // (into a register: GCC's __readeflags pops them to a place on the stack, and reads them from 8 bytes beside it)
+    __asm__ __volatile__("pushfq\n\tpopq %0\n\tcli" : "=r"(flags) :: "memory");
+
+    return (flags & 0x200) != 0;
+}
+
+static __inline void wl_allow_interrupts(bool on) {
+    if (on)
+        __asm__ __volatile__("sti" ::: "memory");
+}
