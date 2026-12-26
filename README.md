@@ -49,7 +49,7 @@ holds the tests and the other drivers:
 * LUKS2 and LUKS1 with AES-128/192/256 in xts-plain64, xts-plain, cbc-essiv:sha256,
   cbc-plain64 or cbc-plain and sector sizes from 512 to 4096 bytes
 * PBKDF2 (sha1, sha256, sha512), Argon2i and Argon2id
-* Unicode passphrases, key files and detached headers
+* Unicode passphrases, key files and header backups used as detached headers
 * Partitions (GPT, MBR) and whole disks
 
 WinLUKS refuses other ciphers, dm-integrity, containers being re-encrypted and unknown requirements.
@@ -70,7 +70,7 @@ winluks open <device> [options]      unlock
     --allow-discards                 pass TRIM through (reveals which blocks are unused)
     --key-file F [--keyfile-offset N] [--keyfile-size N]
     --key-slot N                     try only this key slot
-    --header F                       detached LUKS header
+    --header F                       header backup to use instead of the one on the device
     --test-passphrase                check the passphrase, don't open
     --json                           machine-readable JSON output
 winluks close <X:|UUID|N|device> [--force]
@@ -100,6 +100,9 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * `open` refuses to run while hibernation is on. Turn off hibernation and Fast Startup with
   `powercfg /h off`. If you turn hibernation on while a container is open, every volume is closed
   before Windows sleeps, hibernates or shuts down.
+* `--header` takes what `cryptsetup luksHeaderBackup` writes. Headers made with
+  `cryptsetup luksFormat --header` are refused because the data of such a container starts at the
+  beginning of the device.
 * WinLUKS volumes can't hold shadow copies, paging files, hibernation files or crash dumps.
 * Disk Management shows a whole-disk container as an uninitialized disk. Initializing it overwrites
   the LUKS header.
