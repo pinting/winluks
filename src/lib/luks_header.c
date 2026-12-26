@@ -376,424 +376,477 @@ static bool decode_b64_field(const luks_json* obj, const char* key, uint8_t* out
     return luks_base64_decode(s, out, max, len) == LUKS_OK && *len > 0;
 }
 
-static int parse_luks2_json(const luks_json* root, uint64_t hdr_size, uint64_t device_size, luks_header* hdr,
-                            char* err, size_t errlen) {
-    const luks_json *config, *segments, *keyslots, *digests, *req, *mand, *flags, *seg = NULL, *c;
-    uint64_t json_size, keyslots_size, meta_end;
-    int64_t ival;
-    const char *type, *enc, *size;
-    unsigned int num_segments = 0;
+typedef struct {
+    luks_header* hdr;
+    uint64_t hdr_size;
+    uint64_t meta_end;      // where the keyslots' areas end
+    uint64_t device_size;   // 0: not known
+    char* err;
+    size_t errlen;
+} luks2_parser;
 
-    if (root->type != LUKS_JSON_OBJECT) {
-        seterr(err, errlen, "LUKS2: JSON metadata is not an object");
-        return LUKS_ERR_FORMAT;
+#if defined(__GNUC__)
+#define PRINTF_LIKE(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define PRINTF_LIKE(fmt, args)
+#endif
+
+// The metadata is damaged: what the caller returns.
+static PRINTF_LIKE(2, 3) int invalid(luks2_parser* p, const char* fmt, ...) {
+    va_list ap;
+
+    if (p->err && p->errlen > 0) {
+        va_start(ap, fmt);
+        vsnprintf(p->err, p->errlen, fmt, ap);
+        va_end(ap);
     }
+
+    return LUKS_ERR_FORMAT;
+}
+
+// The metadata is fine, but this can't open the volume. The first reason is kept.
+static PRINTF_LIKE(2, 3) void set_unsupported(luks2_parser* p, const char* fmt, ...) {
+    va_list ap;
+
+    if (p->hdr->unsupported[0])
+        return;
+
+    va_start(ap, fmt);
+    vsnprintf(p->hdr->unsupported, sizeof(p->hdr->unsupported), fmt, ap);
+    va_end(ap);
+}
+
+static bool is_object(const luks_json* j) {
+    return j && j->type == LUKS_JSON_OBJECT;
+}
+
+static bool is_array(const luks_json* j) {
+    return j && j->type == LUKS_JSON_ARRAY;
+}
+
+static int parse_config(luks2_parser* p, const luks_json* config) {
+    uint64_t json_size, keyslots_size;
+    const luks_json *req, *mand, *flags, *c;
+
+    if (!luks_json_get_u64_string(config, "json_size", &json_size) || json_size != p->hdr_size - LUKS2_BIN_HDR ||
+        !luks_json_get_u64_string(config, "keyslots_size", &keyslots_size))
+        return invalid(p, "LUKS2: invalid json_size or keyslots_size");
+
+    if (keyslots_size % 4096 != 0 || keyslots_size > (1ull << 40))
+        return invalid(p, "LUKS2: invalid keyslots_size");
+
+    p->meta_end = (2 * p->hdr_size) + keyslots_size;
+
+    // Requirements we don't know (e.g. an interrupted online re-encryption) make the volume unsafe to touch.
+    req = luks_json_get(config, "requirements");
+    mand = req ? luks_json_get(req, "mandatory") : NULL;
+
+    if (is_array(mand) && mand->child) {
+        const char* name = mand->child->type == LUKS_JSON_STRING ? mand->child->str : "?";
+
+        set_unsupported(p, "mandatory requirement \"%s\" is not supported%s", name,
+                        strncmp(name, "online-reencrypt", 16) ? "" :
+                        " (finish the re-encryption with cryptsetup on Linux first)");
+    }
+
+    flags = luks_json_get(config, "flags");
+
+    for (c = is_array(flags) ? flags->child : NULL; c; c = c->next) {
+        if (c->type == LUKS_JSON_STRING && !strcmp(c->str, "allow-discards"))
+            p->hdr->persistent_allow_discards = true;
+    }
+
+    return LUKS_OK;
+}
+
+// Where a crypt segment's data is.
+static int parse_segment_range(luks2_parser* p, const luks_json* seg, const char* size) {
+    luks_header* hdr = p->hdr;
+
+    if (!strcmp(size, "dynamic"))
+        hdr->payload_length = 0;
+    else if (!luks_json_get_u64_string(seg, "size", &hdr->payload_length) || hdr->payload_length == 0 ||
+             hdr->payload_length % hdr->sector_size != 0)
+        return invalid(p, "LUKS2: invalid segment size");
+
+    if (hdr->payload_offset % hdr->sector_size != 0 || hdr->payload_offset < p->meta_end)
+        return invalid(p, "LUKS2: invalid segment offset");
+
+    if (p->device_size != 0 && (hdr->payload_offset >= p->device_size ||
+        (hdr->payload_length != 0 && hdr->payload_length > p->device_size - hdr->payload_offset)))
+        return invalid(p, "LUKS2: data segment extends beyond the end of the device");
+
+    // dm-crypt rejects an iv_offset that isn't a multiple of the sector size
+    if (hdr->iv_tweak % (hdr->sector_size / 512) != 0)
+        return invalid(p, "LUKS2: invalid iv_tweak");
+
+    return LUKS_OK;
+}
+
+static int parse_crypt_segment(luks2_parser* p, const luks_json* seg) {
+    luks_header* hdr = p->hdr;
+    const char* enc = luks_json_get_string(seg, "encryption");
+    const char* size = luks_json_get_string(seg, "size");
+    const luks_json* integrity;
+    int64_t sector_size;
+    int ret;
+
+    if (!enc || !size || !luks_json_get_u64_string(seg, "offset", &hdr->payload_offset) ||
+        !luks_json_get_u64_string(seg, "iv_tweak", &hdr->iv_tweak) || !luks_json_get_int(seg, "sector_size", &sector_size))
+        return invalid(p, "LUKS2: crypt segment is missing offset, size, iv_tweak, encryption or sector_size");
+
+    if (sector_size != 512 && sector_size != 1024 && sector_size != 2048 && sector_size != 4096)
+        return invalid(p, "LUKS2: invalid sector size %lld", (long long)sector_size);
+
+    hdr->sector_size = (uint32_t)sector_size;
+    snprintf(hdr->cipher_spec, sizeof(hdr->cipher_spec), "%s", enc);
+
+    ret = parse_segment_range(p, seg, size);
+    if (ret != LUKS_OK)
+        return ret;
+
+    integrity = luks_json_get(seg, "integrity");
+    if (integrity) {
+        const char* type = luks_json_get_string(integrity, "type");
+
+        if (!type || strcmp(type, "none"))
+            set_unsupported(p, "authenticated encryption (dm-integrity) is not supported");
+    }
+
+    if (!luks_parse_cipher_spec(enc, &hdr->cipher, &hdr->mode, &hdr->iv_32bit)) {
+        hdr->cipher = hdr->mode = 0;
+        set_unsupported(p, "cipher %s is not supported", enc);
+    }
+
+    return LUKS_OK;
+}
+
+static int parse_segments(luks2_parser* p, const luks_json* segments) {
+    const luks_json *seg = segments->child, *c;
+    unsigned int count = 0;
+    const char* type;
+
+    for (c = seg; c; c = c->next) {
+        count++;
+    }
+
+    if (count == 0)
+        return invalid(p, "LUKS2: no data segment");
+
+    if (count > 1)
+        set_unsupported(p, "%u data segments (re-encryption in progress?)", count);
+
+    p->hdr->segment_id = parse_id(seg->key, 1 << 16);
+    type = luks_json_get_string(seg, "type");
+
+    if (p->hdr->segment_id < 0 || !type || seg->type != LUKS_JSON_OBJECT)
+        return invalid(p, "LUKS2: invalid segment");
+
+    if (!strcmp(type, "crypt"))
+        return parse_crypt_segment(p, seg);
+
+    set_unsupported(p, "segment type \"%s\" is not supported", type);
+
+    return LUKS_OK;
+}
+
+// Reads a digest into the next free place of the header, which it only takes if it can be used.
+static int parse_digest(luks2_parser* p, const luks_json* c) {
+    luks_header* hdr = p->hdr;
+    const char *type, *hash;
+    const luks_json *slots, *segs, *k;
+    int64_t iterations;
+    luks_digest* d;
+    int id = parse_id(c->key, 1 << 16);
+
+    if (id < 0 || c->type != LUKS_JSON_OBJECT)
+        return invalid(p, "LUKS2: invalid digest");
+
+    type = luks_json_get_string(c, "type");
+    if (!type || strcmp(type, "pbkdf2")) {
+        set_unsupported(p, "digest type \"%s\" is not supported", type ? type : "?");
+        return LUKS_OK;
+    }
+
+    if (hdr->num_digests >= LUKS_MAX_DIGESTS)
+        return invalid(p, "LUKS2: too many digests");
+
+    d = &hdr->digests[hdr->num_digests];
+    memset(d, 0, sizeof(*d));
+    d->id = id;
+
+    hash = luks_json_get_string(c, "hash");
+    d->hash = hash ? luks_hash_from_name(hash) : 0;
+
+    slots = luks_json_get(c, "keyslots");
+    segs = luks_json_get(c, "segments");
+
+    if (!luks_json_get_int(c, "iterations", &iterations) || iterations <= 0 || iterations > UINT32_MAX ||
+        !decode_b64_field(c, "salt", d->salt, sizeof(d->salt), &d->salt_len) ||
+        !decode_b64_field(c, "digest", d->digest, sizeof(d->digest), &d->digest_len) ||
+        !is_array(slots) || !is_array(segs))
+        return invalid(p, "LUKS2: digest %d is invalid", id);
+
+    d->iterations = (uint32_t)iterations;
+
+    for (k = slots->child; k; k = k->next) {
+        int slot = k->type == LUKS_JSON_STRING ? parse_id(k->str, LUKS_MAX_KEYSLOTS) : -1;
+
+        if (slot < 0)
+            return invalid(p, "LUKS2: digest %d references an invalid keyslot", id);
+
+        d->keyslots |= 1ull << slot;
+    }
+
+    d->for_segment = array_has_id(segs, hdr->segment_id);
+
+    if (d->hash != 0)
+        hdr->num_digests++;
+    else if (d->for_segment)
+        set_unsupported(p, "digest hash %s is not supported", hash ? hash : "?");
+
+    return LUKS_OK;
+}
+
+/* The parts of a keyslot. Each one either fails (the metadata is damaged), or reads its part. A keyslot that is fine but
+ * can't be used here gets a note that says why, and its other parts aren't read. */
+
+static PRINTF_LIKE(2, 3) int set_note(luks_keyslot* slot, const char* fmt, ...) {
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(slot->note, sizeof(slot->note), fmt, ap);
+    va_end(ap);
+
+    return LUKS_OK;
+}
+
+// The anti-forensic splitter.
+static int parse_slot_af(luks_keyslot* slot, const luks_json* af) {
+    const char* type = luks_json_get_string(af, "type");
+    const char* hash = luks_json_get_string(af, "hash");
+    int64_t stripes;
+
+    if (!type || strcmp(type, "luks1") || !hash || !luks_json_get_int(af, "stripes", &stripes) || stripes <= 0 ||
+        stripes > 65536)
+        return set_note(slot, "unsupported AF");
+
+    slot->stripes = (uint32_t)stripes;
+    slot->af_hash = luks_hash_from_name(hash);
+
+    if (slot->af_hash == 0)
+        return set_note(slot, "unsupported AF hash %s", hash);
+
+    return LUKS_OK;
+}
+
+static int parse_slot_area(luks2_parser* p, luks_keyslot* slot, const luks_json* area) {
+    const char* type = luks_json_get_string(area, "type");
+    const char* enc = luks_json_get_string(area, "encryption");
+    int64_t key_size;
+    bool iv_32bit;
+
+    if (!type || !enc || !luks_json_get_u64_string(area, "offset", &slot->area_offset) ||
+        !luks_json_get_u64_string(area, "size", &slot->area_size) || !luks_json_get_int(area, "key_size", &key_size) ||
+        key_size <= 0 || key_size > LUKS_MAX_KEY)
+        return invalid(p, "LUKS2: keyslot %d area is invalid", slot->id);
+
+    slot->area_key_size = (uint32_t)key_size;
+    snprintf(slot->area_encryption, sizeof(slot->area_encryption), "%s", enc);
+
+    if (strcmp(type, "raw"))
+        return set_note(slot, "area type %s", type);
+
+    if (slot->area_offset % 512 != 0 || slot->area_size % 512 != 0 || slot->area_size > LUKS_MAX_AF_SIZE ||
+        slot->area_offset < 2 * p->hdr_size || slot->area_offset > p->meta_end ||
+        slot->area_size > p->meta_end - slot->area_offset || (uint64_t)slot->key_size * slot->stripes > slot->area_size)
+        return invalid(p, "LUKS2: keyslot %d area is out of bounds", slot->id);
+
+    if (!luks_parse_cipher_spec(enc, &slot->area_cipher, &slot->area_mode, &iv_32bit) ||
+        !key_size_ok(slot->area_mode, slot->area_key_size))
+        return set_note(slot, "unsupported area cipher %s", enc);
+
+    return LUKS_OK;
+}
+
+static int parse_pbkdf2(luks2_parser* p, luks_keyslot* slot, const luks_json* kdf) {
+    const char* hash = luks_json_get_string(kdf, "hash");
+    int64_t iterations;
+
+    slot->kdf.type = LUKS_KDF_PBKDF2;
+    slot->kdf.hash = hash ? luks_hash_from_name(hash) : 0;
+
+    if (!luks_json_get_int(kdf, "iterations", &iterations) || iterations <= 0 || iterations > UINT32_MAX)
+        return invalid(p, "LUKS2: keyslot %d KDF is invalid", slot->id);
+
+    slot->kdf.iterations = (uint32_t)iterations;
+
+    if (slot->kdf.hash == 0)
+        return set_note(slot, "unsupported PBKDF2 hash %s", hash ? hash : "?");
+
+    return LUKS_OK;
+}
+
+static int parse_argon2(luks2_parser* p, luks_keyslot* slot, const luks_json* kdf, int type) {
+    int64_t time, memory, cpus;
+
+    slot->kdf.type = type;
+
+    if (!luks_json_get_int(kdf, "time", &time) || !luks_json_get_int(kdf, "memory", &memory) ||
+        !luks_json_get_int(kdf, "cpus", &cpus) || time <= 0 || time > UINT32_MAX || memory <= 0 || cpus <= 0)
+        return invalid(p, "LUKS2: keyslot %d KDF is invalid", slot->id);
+
+    slot->kdf.time = (uint32_t)time;
+    slot->kdf.memory = memory > UINT32_MAX ? UINT32_MAX : (uint32_t)memory;
+    slot->kdf.cpus = cpus > UINT32_MAX ? UINT32_MAX : (uint32_t)cpus;
+
+    if (slot->kdf.memory > LUKS_MAX_ARGON2_MEMORY || slot->kdf.cpus > LUKS_MAX_ARGON2_CPUS ||
+        slot->kdf.memory < 8 * slot->kdf.cpus)
+        return set_note(slot, "Argon2 parameters out of range");
+
+    return LUKS_OK;
+}
+
+static int parse_slot_kdf(luks2_parser* p, luks_keyslot* slot, const luks_json* kdf) {
+    const char* type = luks_json_get_string(kdf, "type");
+
+    if (!type)
+        return invalid(p, "LUKS2: keyslot %d KDF is invalid", slot->id);
+
+    if (!decode_b64_field(kdf, "salt", slot->kdf.salt, sizeof(slot->kdf.salt), &slot->kdf.salt_len))
+        return invalid(p, "LUKS2: keyslot %d KDF salt is invalid", slot->id);
+
+    if (!strcmp(type, "pbkdf2"))
+        return parse_pbkdf2(p, slot, kdf);
+
+    if (!strcmp(type, "argon2id"))
+        return parse_argon2(p, slot, kdf, LUKS_KDF_ARGON2ID);
+
+    if (!strcmp(type, "argon2i"))
+        return parse_argon2(p, slot, kdf, LUKS_KDF_ARGON2I);
+
+    return set_note(slot, "unsupported KDF %s", type);
+}
+
+static bool opens_segment(const luks_header* hdr, int slot) {
+    int i;
+
+    for (i = 0; i < hdr->num_digests; i++) {
+        if (hdr->digests[i].for_segment && hdr->digests[i].keyslots & (1ull << slot))
+            return true;
+    }
+
+    return false;
+}
+
+static int parse_keyslot(luks2_parser* p, const luks_json* c) {
+    luks_header* hdr = p->hdr;
+    const luks_json *af, *area, *kdf;
+    const char* type;
+    luks_keyslot* slot;
+    int64_t value;
+    int ret, id = parse_id(c->key, LUKS_MAX_KEYSLOTS);
+
+    if (id < 0 || c->type != LUKS_JSON_OBJECT)
+        return invalid(p, "LUKS2: invalid keyslot id");
+
+    // (each ID is there once, as the JSON parser refuses duplicate names: there are never too many)
+    slot = &hdr->slots[hdr->num_slots++];
+    memset(slot, 0, sizeof(*slot));
+    slot->id = id;
+    slot->priority = 1;
+
+    type = luks_json_get_string(c, "type");
+    if (!type || strcmp(type, "luks2"))
+        return set_note(slot, "type %s", type ? type : "?");
+
+    if (luks_json_get_int(c, "priority", &value)) {
+        if (value < 0 || value > 2)
+            return invalid(p, "LUKS2: keyslot %d has invalid priority", id);
+
+        slot->priority = (int)value;
+    }
+
+    af = luks_json_get(c, "af");
+    area = luks_json_get(c, "area");
+    kdf = luks_json_get(c, "kdf");
+
+    if (!luks_json_get_int(c, "key_size", &value) || value <= 0 || value > LUKS_MAX_KEY || !af || !area || !kdf)
+        return invalid(p, "LUKS2: keyslot %d is invalid", id);
+
+    slot->key_size = (uint32_t)value;
+
+    ret = parse_slot_af(slot, af);
+
+    if (ret == LUKS_OK && !slot->note[0])
+        ret = parse_slot_area(p, slot, area);
+
+    if (ret == LUKS_OK && !slot->note[0])
+        ret = parse_slot_kdf(p, slot, kdf);
+
+    if (ret != LUKS_OK || slot->note[0])
+        return ret;
+
+    if (!opens_segment(hdr, id))
+        return set_note(slot, "not bound to the data segment");
+
+    if (hdr->mode && !key_size_ok(hdr->mode, slot->key_size))
+        return set_note(slot, "key size doesn't match the segment cipher");
+
+    slot->usable = true;
+
+    return LUKS_OK;
+}
+
+static bool has_segment_digest(const luks_header* hdr) {
+    int i;
+
+    for (i = 0; i < hdr->num_digests; i++) {
+        if (hdr->digests[i].for_segment)
+            return true;
+    }
+
+    return false;
+}
+
+static int parse_luks2_json(luks2_parser* p, const luks_json* root) {
+    const luks_json *config, *segments, *keyslots, *digests, *c;
+    int ret;
+
+    if (root->type != LUKS_JSON_OBJECT)
+        return invalid(p, "LUKS2: JSON metadata is not an object");
 
     config = luks_json_get(root, "config");
     segments = luks_json_get(root, "segments");
     keyslots = luks_json_get(root, "keyslots");
     digests = luks_json_get(root, "digests");
 
-    if (!config || config->type != LUKS_JSON_OBJECT || !segments || segments->type != LUKS_JSON_OBJECT ||
-        !keyslots || keyslots->type != LUKS_JSON_OBJECT || !digests || digests->type != LUKS_JSON_OBJECT) {
-        seterr(err, errlen, "LUKS2: JSON metadata is missing config, segments, keyslots or digests");
-        return LUKS_ERR_FORMAT;
+    if (!is_object(config) || !is_object(segments) || !is_object(keyslots) || !is_object(digests))
+        return invalid(p, "LUKS2: JSON metadata is missing config, segments, keyslots or digests");
+
+    ret = parse_config(p, config);
+
+    if (ret == LUKS_OK)
+        ret = parse_segments(p, segments);
+
+    // the digests need the segment, the keyslots need both
+    for (c = digests->child; c && ret == LUKS_OK; c = c->next) {
+        ret = parse_digest(p, c);
     }
 
-    if (!luks_json_get_u64_string(config, "json_size", &json_size) || json_size != hdr_size - LUKS2_BIN_HDR ||
-        !luks_json_get_u64_string(config, "keyslots_size", &keyslots_size)) {
-        seterr(err, errlen, "LUKS2: invalid json_size or keyslots_size");
-        return LUKS_ERR_FORMAT;
+    for (c = keyslots->child; c && ret == LUKS_OK; c = c->next) {
+        ret = parse_keyslot(p, c);
     }
 
-    if (keyslots_size % 4096 != 0 || keyslots_size > (1ull << 40)) {
-        seterr(err, errlen, "LUKS2: invalid keyslots_size");
-        return LUKS_ERR_FORMAT;
-    }
+    if (ret == LUKS_OK && !has_segment_digest(p->hdr))
+        set_unsupported(p, "no usable digest for the data segment");
 
-    meta_end = (2 * hdr_size) + keyslots_size;
-
-    // Requirements we don't know (e.g. an interrupted online re-encryption) make the volume unsafe to touch.
-    req = luks_json_get(config, "requirements");
-    if (req) {
-        mand = luks_json_get(req, "mandatory");
-
-        if (mand && mand->type == LUKS_JSON_ARRAY && mand->child) {
-            const luks_json* r = mand->child;
-
-            seterr(hdr->unsupported, sizeof(hdr->unsupported), "mandatory requirement \"%s\" is not supported%s",
-                   r->type == LUKS_JSON_STRING ? r->str : "?",
-                   r->type == LUKS_JSON_STRING && !strncmp(r->str, "online-reencrypt", 16) ?
-                   " (finish the re-encryption with cryptsetup on Linux first)" : "");
-        }
-    }
-
-    flags = luks_json_get(config, "flags");
-    if (flags && flags->type == LUKS_JSON_ARRAY) {
-        for (c = flags->child; c; c = c->next) {
-            if (c->type == LUKS_JSON_STRING && !strcmp(c->str, "allow-discards"))
-                hdr->persistent_allow_discards = true;
-        }
-    }
-
-    /* ---- segments ---- */
-
-    for (c = segments->child; c; c = c->next) {
-        num_segments++;
-        seg = c;
-    }
-
-    if (num_segments == 0) {
-        seterr(err, errlen, "LUKS2: no data segment");
-        return LUKS_ERR_FORMAT;
-    }
-
-    if (num_segments > 1) {
-        if (!hdr->unsupported[0])
-            seterr(hdr->unsupported, sizeof(hdr->unsupported), "%u data segments (re-encryption in progress?)", num_segments);
-
-        seg = segments->child;
-    }
-
-    hdr->segment_id = parse_id(seg->key, 1 << 16);
-    type = luks_json_get_string(seg, "type");
-    enc = luks_json_get_string(seg, "encryption");
-    size = luks_json_get_string(seg, "size");
-
-    if (hdr->segment_id < 0 || !type || seg->type != LUKS_JSON_OBJECT) {
-        seterr(err, errlen, "LUKS2: invalid segment");
-        return LUKS_ERR_FORMAT;
-    }
-
-    if (strcmp(type, "crypt")) {
-        if (!hdr->unsupported[0])
-            seterr(hdr->unsupported, sizeof(hdr->unsupported), "segment type \"%s\" is not supported", type);
-    } else {
-        const luks_json* integrity;
-
-        if (!enc || !size || !luks_json_get_u64_string(seg, "offset", &hdr->payload_offset) ||
-            !luks_json_get_u64_string(seg, "iv_tweak", &hdr->iv_tweak) || !luks_json_get_int(seg, "sector_size", &ival)) {
-            seterr(err, errlen, "LUKS2: crypt segment is missing offset, size, iv_tweak, encryption or sector_size");
-            return LUKS_ERR_FORMAT;
-        }
-
-        if (ival != 512 && ival != 1024 && ival != 2048 && ival != 4096) {
-            seterr(err, errlen, "LUKS2: invalid sector size %lld", (long long)ival);
-            return LUKS_ERR_FORMAT;
-        }
-
-        hdr->sector_size = (uint32_t)ival;
-        snprintf(hdr->cipher_spec, sizeof(hdr->cipher_spec), "%s", enc);
-
-        if (!strcmp(size, "dynamic"))
-            hdr->payload_length = 0;
-        else if (!luks_json_get_u64_string(seg, "size", &hdr->payload_length) || hdr->payload_length == 0 ||
-                 hdr->payload_length % hdr->sector_size != 0) {
-            seterr(err, errlen, "LUKS2: invalid segment size");
-            return LUKS_ERR_FORMAT;
-        }
-
-        if (hdr->payload_offset % hdr->sector_size != 0 || hdr->payload_offset < meta_end) {
-            seterr(err, errlen, "LUKS2: invalid segment offset");
-            return LUKS_ERR_FORMAT;
-        }
-
-        if (device_size != 0 && (hdr->payload_offset >= device_size ||
-            (hdr->payload_length != 0 && hdr->payload_length > device_size - hdr->payload_offset))) {
-            seterr(err, errlen, "LUKS2: data segment extends beyond the end of the device");
-            return LUKS_ERR_FORMAT;
-        }
-
-        // dm-crypt rejects an iv_offset that isn't a multiple of the sector size
-        if (hdr->iv_tweak % (hdr->sector_size / 512) != 0) {
-            seterr(err, errlen, "LUKS2: invalid iv_tweak");
-            return LUKS_ERR_FORMAT;
-        }
-
-        integrity = luks_json_get(seg, "integrity");
-        if (integrity) {
-            const char* itype = luks_json_get_string(integrity, "type");
-
-            if (!itype || strcmp(itype, "none")) {
-                if (!hdr->unsupported[0])
-                    seterr(hdr->unsupported, sizeof(hdr->unsupported), "authenticated encryption (dm-integrity) is not supported");
-            }
-        }
-
-        if (!luks_parse_cipher_spec(enc, &hdr->cipher, &hdr->mode, &hdr->iv_32bit)) {
-            hdr->cipher = hdr->mode = 0;
-
-            if (!hdr->unsupported[0])
-                seterr(hdr->unsupported, sizeof(hdr->unsupported), "cipher %s is not supported", enc);
-        }
-    }
-
-    /* ---- digests ---- */
-
-    hdr->num_digests = 0;
-
-    for (c = digests->child; c; c = c->next) {
-        luks_digest* d;
-        const char* hname;
-        const luks_json *ks, *segs, *k;
-        int id = parse_id(c->key, 1 << 16);
-
-        if (id < 0 || c->type != LUKS_JSON_OBJECT) {
-            seterr(err, errlen, "LUKS2: invalid digest");
-            return LUKS_ERR_FORMAT;
-        }
-
-        type = luks_json_get_string(c, "type");
-        if (!type || strcmp(type, "pbkdf2")) {
-            if (!hdr->unsupported[0])
-                seterr(hdr->unsupported, sizeof(hdr->unsupported), "digest type \"%s\" is not supported", type ? type : "?");
-            continue;
-        }
-
-        if (hdr->num_digests >= LUKS_MAX_DIGESTS) {
-            seterr(err, errlen, "LUKS2: too many digests");
-            return LUKS_ERR_FORMAT;
-        }
-
-        d = &hdr->digests[hdr->num_digests];
-        memset(d, 0, sizeof(*d));
-        d->id = id;
-
-        hname = luks_json_get_string(c, "hash");
-        d->hash = hname ? luks_hash_from_name(hname) : 0;
-
-        if (!luks_json_get_int(c, "iterations", &ival) || ival <= 0 || ival > UINT32_MAX ||
-            !decode_b64_field(c, "salt", d->salt, sizeof(d->salt), &d->salt_len) ||
-            !decode_b64_field(c, "digest", d->digest, sizeof(d->digest), &d->digest_len)) {
-            seterr(err, errlen, "LUKS2: digest %d is invalid", id);
-            return LUKS_ERR_FORMAT;
-        }
-
-        d->iterations = (uint32_t)ival;
-
-        ks = luks_json_get(c, "keyslots");
-        segs = luks_json_get(c, "segments");
-
-        if (!ks || ks->type != LUKS_JSON_ARRAY || !segs || segs->type != LUKS_JSON_ARRAY) {
-            seterr(err, errlen, "LUKS2: digest %d is invalid", id);
-            return LUKS_ERR_FORMAT;
-        }
-
-        for (k = ks->child; k; k = k->next) {
-            int kid = k->type == LUKS_JSON_STRING ? parse_id(k->str, LUKS_MAX_KEYSLOTS) : -1;
-
-            if (kid < 0) {
-                seterr(err, errlen, "LUKS2: digest %d references an invalid keyslot", id);
-                return LUKS_ERR_FORMAT;
-            }
-
-            d->keyslots |= 1ull << kid;
-        }
-
-        d->for_segment = array_has_id(segs, hdr->segment_id);
-
-        if (d->hash == 0) {
-            if (d->for_segment && !hdr->unsupported[0])
-                seterr(hdr->unsupported, sizeof(hdr->unsupported), "digest hash %s is not supported", hname ? hname : "?");
-            continue;
-        }
-
-        hdr->num_digests++;
-    }
-
-    /* ---- keyslots ---- */
-
-    hdr->num_slots = 0;
-
-    for (c = keyslots->child; c; c = c->next) {
-        luks_keyslot* slot;
-        const luks_json *af, *area, *kdf;
-        const char *kdftype, *afhash, *areatype;
-        int id = parse_id(c->key, LUKS_MAX_KEYSLOTS), i;
-        bool linked = false;
-
-        if (id < 0 || c->type != LUKS_JSON_OBJECT) {
-            seterr(err, errlen, "LUKS2: invalid keyslot id");
-            return LUKS_ERR_FORMAT;
-        }
-
-        slot = &hdr->slots[hdr->num_slots++];
-        memset(slot, 0, sizeof(*slot));
-        slot->id = id;
-        slot->priority = 1;
-
-        type = luks_json_get_string(c, "type");
-
-        if (!type || strcmp(type, "luks2")) {
-            snprintf(slot->note, sizeof(slot->note), "type %s", type ? type : "?");
-            continue;
-        }
-
-        if (luks_json_get_int(c, "priority", &ival)) {
-            if (ival < 0 || ival > 2) {
-                seterr(err, errlen, "LUKS2: keyslot %d has invalid priority", id);
-                return LUKS_ERR_FORMAT;
-            }
-
-            slot->priority = (int)ival;
-        }
-
-        af = luks_json_get(c, "af");
-        area = luks_json_get(c, "area");
-        kdf = luks_json_get(c, "kdf");
-
-        if (!luks_json_get_int(c, "key_size", &ival) || ival <= 0 || ival > LUKS_MAX_KEY || !af || !area || !kdf) {
-            seterr(err, errlen, "LUKS2: keyslot %d is invalid", id);
-            return LUKS_ERR_FORMAT;
-        }
-
-        slot->key_size = (uint32_t)ival;
-
-        /* anti-forensic splitter */
-        type = luks_json_get_string(af, "type");
-        afhash = luks_json_get_string(af, "hash");
-
-        if (!type || strcmp(type, "luks1") || !afhash || !luks_json_get_int(af, "stripes", &ival) ||
-            ival <= 0 || ival > 65536) {
-            snprintf(slot->note, sizeof(slot->note), "unsupported AF");
-            continue;
-        }
-
-        slot->stripes = (uint32_t)ival;
-        slot->af_hash = luks_hash_from_name(afhash);
-
-        if (slot->af_hash == 0) {
-            snprintf(slot->note, sizeof(slot->note), "unsupported AF hash %s", afhash);
-            continue;
-        }
-
-        /* keyslot area */
-        areatype = luks_json_get_string(area, "type");
-        enc = luks_json_get_string(area, "encryption");
-
-        if (!areatype || !enc || !luks_json_get_u64_string(area, "offset", &slot->area_offset) ||
-            !luks_json_get_u64_string(area, "size", &slot->area_size) || !luks_json_get_int(area, "key_size", &ival) ||
-            ival <= 0 || ival > LUKS_MAX_KEY) {
-            seterr(err, errlen, "LUKS2: keyslot %d area is invalid", id);
-            return LUKS_ERR_FORMAT;
-        }
-
-        slot->area_key_size = (uint32_t)ival;
-        snprintf(slot->area_encryption, sizeof(slot->area_encryption), "%s", enc);
-
-        if (strcmp(areatype, "raw")) {
-            snprintf(slot->note, sizeof(slot->note), "area type %s", areatype);
-            continue;
-        }
-
-        if (slot->area_offset % 512 != 0 || slot->area_size % 512 != 0 || slot->area_size > LUKS_MAX_AF_SIZE ||
-            slot->area_offset < 2 * hdr_size || slot->area_offset > meta_end || slot->area_size > meta_end - slot->area_offset ||
-            (uint64_t)slot->key_size * slot->stripes > slot->area_size) {
-            seterr(err, errlen, "LUKS2: keyslot %d area is out of bounds", id);
-            return LUKS_ERR_FORMAT;
-        }
-
-        {
-            bool iv32;
-
-            if (!luks_parse_cipher_spec(enc, &slot->area_cipher, &slot->area_mode, &iv32) ||
-                !key_size_ok(slot->area_mode, slot->area_key_size)) {
-                snprintf(slot->note, sizeof(slot->note), "unsupported area cipher %s", enc);
-                continue;
-            }
-        }
-
-        /* KDF */
-        kdftype = luks_json_get_string(kdf, "type");
-
-        if (!kdftype) {
-            seterr(err, errlen, "LUKS2: keyslot %d KDF is invalid", id);
-            return LUKS_ERR_FORMAT;
-        }
-
-        if (!decode_b64_field(kdf, "salt", slot->kdf.salt, sizeof(slot->kdf.salt), &slot->kdf.salt_len)) {
-            seterr(err, errlen, "LUKS2: keyslot %d KDF salt is invalid", id);
-            return LUKS_ERR_FORMAT;
-        }
-
-        if (!strcmp(kdftype, "pbkdf2")) {
-            const char* h = luks_json_get_string(kdf, "hash");
-
-            slot->kdf.type = LUKS_KDF_PBKDF2;
-            slot->kdf.hash = h ? luks_hash_from_name(h) : 0;
-
-            if (!luks_json_get_int(kdf, "iterations", &ival) || ival <= 0 || ival > UINT32_MAX) {
-                seterr(err, errlen, "LUKS2: keyslot %d KDF is invalid", id);
-                return LUKS_ERR_FORMAT;
-            }
-
-            slot->kdf.iterations = (uint32_t)ival;
-
-            if (slot->kdf.hash == 0) {
-                snprintf(slot->note, sizeof(slot->note), "unsupported PBKDF2 hash %s", h ? h : "?");
-                continue;
-            }
-        } else if (!strcmp(kdftype, "argon2id") || !strcmp(kdftype, "argon2i")) {
-            int64_t t, m, p;
-
-            slot->kdf.type = !strcmp(kdftype, "argon2id") ? LUKS_KDF_ARGON2ID : LUKS_KDF_ARGON2I;
-
-            if (!luks_json_get_int(kdf, "time", &t) || !luks_json_get_int(kdf, "memory", &m) ||
-                !luks_json_get_int(kdf, "cpus", &p) || t <= 0 || t > UINT32_MAX || m <= 0 || p <= 0) {
-                seterr(err, errlen, "LUKS2: keyslot %d KDF is invalid", id);
-                return LUKS_ERR_FORMAT;
-            }
-
-            slot->kdf.time = (uint32_t)t;
-            slot->kdf.memory = m > UINT32_MAX ? UINT32_MAX : (uint32_t)m;
-            slot->kdf.cpus = p > UINT32_MAX ? UINT32_MAX : (uint32_t)p;
-
-            if (slot->kdf.memory > LUKS_MAX_ARGON2_MEMORY || slot->kdf.cpus > LUKS_MAX_ARGON2_CPUS ||
-                slot->kdf.memory < 8 * slot->kdf.cpus) {
-                snprintf(slot->note, sizeof(slot->note), "Argon2 parameters out of range");
-                continue;
-            }
-        } else {
-            snprintf(slot->note, sizeof(slot->note), "unsupported KDF %s", kdftype);
-            continue;
-        }
-
-        for (i = 0; i < hdr->num_digests; i++) {
-            if (hdr->digests[i].for_segment && hdr->digests[i].keyslots & (1ull << id))
-                linked = true;
-        }
-
-        if (!linked) {
-            snprintf(slot->note, sizeof(slot->note), "not bound to the data segment");
-            continue;
-        }
-
-        if (hdr->mode && !key_size_ok(hdr->mode, slot->key_size)) {
-            snprintf(slot->note, sizeof(slot->note), "key size doesn't match the segment cipher");
-            continue;
-        }
-
-        slot->usable = true;
-    }
-
-    if (!hdr->unsupported[0]) {
-        bool any = false;
-        int i;
-
-        for (i = 0; i < hdr->num_digests; i++) {
-            if (hdr->digests[i].for_segment)
-                any = true;
-        }
-
-        if (!any)
-            seterr(hdr->unsupported, sizeof(hdr->unsupported), "no usable digest for the data segment");
-    }
-
-    return LUKS_OK;
+    return ret;
 }
 
 static int read_luks2(luks_read_fn rd, void* ctx, uint64_t device_size, luks_header* hdr, char* err, size_t errlen) {
     luks2_candidate prim, sec, *use;
+    luks2_parser parser;
     luks_json_doc doc;
     luks_json* root;
     char jerr[96];
@@ -849,7 +902,14 @@ static int read_luks2(luks_read_fn rd, void* ctx, uint64_t device_size, luks_hea
         goto end;
     }
 
-    ret = parse_luks2_json(root, use->hdr_size, device_size, hdr, err, errlen);
+    parser.hdr = hdr;
+    parser.hdr_size = use->hdr_size;
+    parser.meta_end = 0;
+    parser.device_size = device_size;
+    parser.err = err;
+    parser.errlen = errlen;
+
+    ret = parse_luks2_json(&parser, root);
 
     luks_json_free(&doc);
 
