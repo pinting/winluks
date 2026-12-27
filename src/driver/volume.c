@@ -524,7 +524,8 @@ static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
  * on trying to write a file's last pages, once a second and for ever (exFAT tells it
  * STATUS_WRONG_VOLUME), and keeps the file, with it the device, and the driver can't unload.
  * A device that PnP removes is known not to come back; ours isn't one of PnP's. This also
- * finds volumes the file system has dismounted and only keeps for open files. */
+ * finds volumes the file system has dismounted and only keeps for open files: after "fsutil
+ * volume dismount" exFAT often keeps the old one, until its device is removed. */
 static void invalidate_fs(wl_volume* vol) {
     static const WCHAR* const names[] = { L"\\ExFat", L"\\Fat" };
     OBJECT_ATTRIBUTES oa;
@@ -737,8 +738,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     ExWaitForRundownProtectionRelease(&vol->rundown);
 
-    if (force || device_gone)
-        invalidate_fs(vol);     // (a close that had to wait for nobody leaves nothing behind)
+    invalidate_fs(vol);
 
     locked = end_mounts(vol, &dismount_handle);
 
