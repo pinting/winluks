@@ -1210,115 +1210,86 @@ static void format_devname(ULONG number, WCHAR* buf, PUNICODE_STRING us) {
     us->MaximumLength = WINLUKS_MAX_DEVNAME * sizeof(WCHAR);
 }
 
-NTSTATUS wl_ioctl_open(PIRP Irp) {
-    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    winluks_open_request* req;
-    winluks_open_reply* reply;
-    wl_volume* vol = NULL;
-    PDEVICE_OBJECT devobj = NULL;
-    PFILE_OBJECT fo = NULL;
-    PDEVICE_OBJECT lower_dev = NULL;
-    UNICODE_STRING path = { 0 };
-    UNICODE_STRING devname;
-    WCHAR devname_buf[WINLUKS_MAX_DEVNAME];
-    GET_LENGTH_INFORMATION gli;
-    ULONG_PTR ret;
-    NTSTATUS Status;
-    ULONG path_len, number, lsec;
-    bool inserted = false;
-    LIST_ENTRY* le;
+/* ------------------------------------------------------------------------
+ * Open
+ * ------------------------------------------------------------------------ */
 
-    if (IrpSp->Parameters.DeviceIoControl.InputBufferLength != sizeof(winluks_open_request) ||
-        IrpSp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(winluks_open_reply)) {
-        RtlSecureZeroMemory(Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.DeviceIoControl.InputBufferLength);
-        return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-    }
+// everything user mode told us
+static NTSTATUS check_request(const winluks_open_request* req) {
+    bool known_mode = req->mode == WINLUKS_MODE_XTS_PLAIN64 || req->mode == WINLUKS_MODE_CBC_ESSIV_SHA256 ||
+                      req->mode == WINLUKS_MODE_CBC_PLAIN64;
+    bool known_sector = req->sector_size == 512 || req->sector_size == 1024 || req->sector_size == 2048 ||
+                        req->sector_size == 4096;
 
-    // copy the request (it holds the key) out of the system buffer and wipe that
-    req = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(winluks_open_request), WL_TAG);
-    if (!req) {
-        RtlSecureZeroMemory(Irp->AssociatedIrp.SystemBuffer, sizeof(winluks_open_request));
-        return wl_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
-    }
+    if (req->abi_version != WINLUKS_ABI_VERSION)
+        return STATUS_REVISION_MISMATCH;
 
-    RtlCopyMemory(req, Irp->AssociatedIrp.SystemBuffer, sizeof(winluks_open_request));
-    RtlSecureZeroMemory(Irp->AssociatedIrp.SystemBuffer, sizeof(winluks_open_request));
+    if ((req->flags & ~WINLUKS_OPEN_VALID_FLAGS) || (req->luks_version != 1 && req->luks_version != 2))
+        return STATUS_INVALID_PARAMETER;
 
-    Status = wl_ensure_selftest();
-    if (!NT_SUCCESS(Status))
-        goto end;
+    if (req->cipher != WINLUKS_CIPHER_AES || !known_mode || !known_sector || !valid_key_len(req->mode, req->key_len))
+        return STATUS_INVALID_PARAMETER;
 
-    /* Not while Windows can hibernate (fast startup, whose "shut down" hibernates the kernel,
-     * needs that too): the volume would stay mounted, and its key would be written to the
-     * hibernation file. Nothing overrides this; that volumes are closed before a hibernation
-     * (power.c) is for one that is turned on while they're open. And no opens while the system is on
-     * its way out of S0 (power.c closes everything then). */
-    if (InterlockedCompareExchange(&wl.leaving_s0, 0, 0) || wl_hibernation_possible()) {
-        Status = STATUS_POWER_STATE_INVALID;
-        goto end;
-    }
+    if (req->payload_offset % 512 || req->payload_length % 512)
+        return STATUS_INVALID_PARAMETER;
 
-    // validate everything user mode told us
-    if (req->abi_version != WINLUKS_ABI_VERSION) {
-        Status = STATUS_REVISION_MISMATCH;
-        goto end;
-    }
+    return STATUS_SUCCESS;
+}
 
-    if ((req->flags & ~WINLUKS_OPEN_VALID_FLAGS) || (req->luks_version != 1 && req->luks_version != 2) ||
-        req->cipher != WINLUKS_CIPHER_AES ||
-        (req->mode != WINLUKS_MODE_XTS_PLAIN64 && req->mode != WINLUKS_MODE_CBC_ESSIV_SHA256 && req->mode != WINLUKS_MODE_CBC_PLAIN64) ||
-        (req->sector_size != 512 && req->sector_size != 1024 && req->sector_size != 2048 && req->sector_size != 4096) ||
-        !valid_key_len(req->mode, req->key_len) || req->payload_offset % 512 || req->payload_length % 512) {
-        Status = STATUS_INVALID_PARAMETER;
-        goto end;
-    }
+static NTSTATUS copy_path(const winluks_open_request* req, PUNICODE_STRING path) {
+    ULONG len = 0;
 
-    for (path_len = 0; path_len < WINLUKS_MAX_PATH && req->device_path[path_len]; path_len++) {
-    }
+    while (len < WINLUKS_MAX_PATH && req->device_path[len])
+        len++;
 
-    if (path_len == 0 || path_len == WINLUKS_MAX_PATH || req->device_path[0] != L'\\') {
-        Status = STATUS_OBJECT_NAME_INVALID;
-        goto end;
-    }
+    if (len == 0 || len == WINLUKS_MAX_PATH || req->device_path[0] != L'\\')
+        return STATUS_OBJECT_NAME_INVALID;
 
-    path.Buffer = ExAllocatePoolWithTag(PagedPool, path_len * sizeof(WCHAR), WL_TAG);
-    if (!path.Buffer) {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto end;
-    }
+    path->Buffer = ExAllocatePoolWithTag(PagedPool, len * sizeof(WCHAR), WL_TAG);
+    if (!path->Buffer)
+        return STATUS_INSUFFICIENT_RESOURCES;
 
-    RtlCopyMemory(path.Buffer, req->device_path, path_len * sizeof(WCHAR));
-    path.Length = path.MaximumLength = (USHORT)(path_len * sizeof(WCHAR));
+    RtlCopyMemory(path->Buffer, req->device_path, len * sizeof(WCHAR));
+    path->Length = path->MaximumLength = (USHORT)(len * sizeof(WCHAR));
 
-    // direct device open: no file system gets mounted for this one
-    Status = IoGetDeviceObjectPointer(&path, FILE_READ_ATTRIBUTES, &fo, &lower_dev);
-    if (!NT_SUCCESS(Status)) {
-        LOG("IoGetDeviceObjectPointer(%wZ) returned %08lx\n", &path, Status);
-        goto end;
-    }
+    return STATUS_SUCCESS;
+}
+
+// the list's lock is held
+static bool is_open_already(PDEVICE_OBJECT lower) {
+    for (LIST_ENTRY* le = wl.volumes.Flink; le != &wl.volumes; le = le->Flink)
+        if (CONTAINING_RECORD(le, wl_volume, list_entry)->lower_base == lower)
+            return true;
+
+    return false;
+}
+
+// Whether it's a device that a volume may be put on. (That it isn't open is found again under the lock that inserts;
+// here it spares the caller the seconds lock_lower waits for our own exclusive handle.)
+static NTSTATUS check_lower(PFILE_OBJECT fo) {
+    bool open;
 
     if (fo->DeviceObject->DriverObject == wl.drvobj) {
         LOG("refusing to stack on our own device\n");
-        Status = STATUS_INVALID_DEVICE_REQUEST;
-        goto end;
+        return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    /* Already open? Found again below, under the lock that inserts; here it spares the caller
-     * the seconds lock_lower waits for our own exclusive handle. */
     lock_list_shared();
-    for (le = wl.volumes.Flink; le != &wl.volumes; le = le->Flink) {
-        wl_volume* v = CONTAINING_RECORD(le, wl_volume, list_entry);
-
-        if (v->lower_base == fo->DeviceObject) {
-            Status = STATUS_DEVICE_BUSY;
-            break;
-        }
-    }
+    open = is_open_already(fo->DeviceObject);
     unlock_list();
-    if (!NT_SUCCESS(Status))
-        goto end;
 
-    number = (ULONG)InterlockedIncrement(&wl.next_number);
+    return open ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+}
+
+// The volume's device, with what the request says about it. It takes over the path and the file object.
+static NTSTATUS create_volume(const winluks_open_request* req, UNICODE_STRING* path, PFILE_OBJECT* fo,
+                              PDEVICE_OBJECT lower_dev, wl_volume** created) {
+    ULONG number = (ULONG)InterlockedIncrement(&wl.next_number);
+    WCHAR devname_buf[WINLUKS_MAX_DEVNAME];
+    UNICODE_STRING devname;
+    PDEVICE_OBJECT devobj;
+    wl_volume* vol;
+    NTSTATUS Status;
 
     format_devname(number, devname_buf, &devname);
 
@@ -1331,7 +1302,7 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
                             (req->flags & WINLUKS_OPEN_READONLY) ? FILE_READ_ONLY_DEVICE : 0, false, &devobj);
     if (!NT_SUCCESS(Status)) {
         LOG("IoCreateDevice returned %08lx\n", Status);
-        goto end;
+        return Status;
     }
 
     vol = devobj->DeviceExtension;
@@ -1344,10 +1315,10 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     InitializeListHead(&vol->list_entry);
     format_devname(number, vol->devname_buf, &vol->devname);
 
-    vol->lower_path = path;
-    path.Buffer = NULL;
-    vol->lower_fo = fo;
-    fo = NULL;
+    vol->lower_path = *path;
+    path->Buffer = NULL;
+    vol->lower_fo = *fo;
+    *fo = NULL;
     vol->lower_dev = lower_dev;
     vol->lower_base = vol->lower_fo->DeviceObject;
 
@@ -1366,12 +1337,21 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     RtlCopyMemory(vol->unique_id, "WINLUKS:", 8);
     RtlCopyMemory(vol->unique_id + 8, vol->uuid, 16);
 
+    *created = vol;
+
+    return STATUS_SUCCESS;
+}
+
+// what the disk is like
+static NTSTATUS look_at_lower(wl_volume* vol) {
+    GET_LENGTH_INFORMATION gli;
+    ULONG_PTR ret;
+    NTSTATUS Status;
+
     Status = wl_lower_ioctl(vol, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &gli, sizeof(gli), &ret);
     if (!NT_SUCCESS(Status) || ret < sizeof(gli)) {
         LOG("volume %lu: IOCTL_DISK_GET_LENGTH_INFO returned %08lx\n", vol->number, Status);
-        if (NT_SUCCESS(Status))
-            Status = STATUS_INVALID_DEVICE_REQUEST;
-        goto end;
+        return NT_SUCCESS(Status) ? STATUS_INVALID_DEVICE_REQUEST : Status;
     }
 
     vol->lower_length = (uint64_t)gli.Length.QuadPart;
@@ -1380,21 +1360,26 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
 
     if (vol->unpluggable && !removable_allowed()) {
         LOG("volume %lu: refusing to open a container on a USB or removable disk\n", vol->number);
-        Status = STATUS_ACCESS_DISABLED_BY_POLICY_DEFAULT;
-        goto end;
+        return STATUS_ACCESS_DISABLED_BY_POLICY_DEFAULT;
     }
 
+    return STATUS_SUCCESS;
+}
+
+// the volume's sectors, and which part of the disk it is
+static NTSTATUS lay_out(wl_volume* vol, const winluks_open_request* req) {
     // the file system never sends us less than one encryption sector, so there is
     // never a read-modify-write cycle
-    lsec = vol->enc_sector_size > vol->lower_sector_size ? vol->enc_sector_size : vol->lower_sector_size;
+    ULONG lsec = max(vol->enc_sector_size, vol->lower_sector_size);
+    uint64_t room;
+
     if (lsec > 4096 || (lsec & (lsec - 1))) {
         LOG("volume %lu: unsupported sector size %lu\n", vol->number, lsec);
-        Status = STATUS_INVALID_PARAMETER;
-        goto end;
+        return STATUS_INVALID_PARAMETER;
     }
 
     vol->sector_size = lsec;
-    vol->phys_sector_size = vol->lower_phys_sector_size > lsec ? vol->lower_phys_sector_size : lsec;
+    vol->phys_sector_size = max(vol->lower_phys_sector_size, lsec);
     if (vol->phys_sector_size > 65536)
         vol->phys_sector_size = lsec;
 
@@ -1402,90 +1387,104 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
 
     if (vol->payload_offset % lsec || vol->payload_offset >= vol->lower_length) {
         LOG("volume %lu: payload offset %I64x not aligned or beyond the device\n", vol->number, vol->payload_offset);
-        Status = STATUS_INVALID_PARAMETER;
-        goto end;
+        return STATUS_INVALID_PARAMETER;
     }
 
-    if (req->payload_length == 0)
-        vol->length = vol->lower_length - vol->payload_offset;
-    else {
-        if (req->payload_length > vol->lower_length - vol->payload_offset) {
-            LOG("volume %lu: payload runs beyond the end of the device\n", vol->number);
-            Status = STATUS_INVALID_PARAMETER;
-            goto end;
-        }
+    room = vol->lower_length - vol->payload_offset;
 
-        vol->length = req->payload_length;
+    if (req->payload_length > room) {
+        LOG("volume %lu: payload runs beyond the end of the device\n", vol->number);
+        return STATUS_INVALID_PARAMETER;
     }
 
+    vol->length = req->payload_length ? req->payload_length : room;
     vol->length -= vol->length % lsec;
 
-    if (vol->length == 0) {
-        Status = STATUS_INVALID_PARAMETER;
-        goto end;
-    }
+    return vol->length ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
 
-    /* Exclusive first, then the identity checks through the device we will write to: what is
-     * checked can't change before the volume exists. */
+/* Exclusive first, then the identity checks through the device we will write to: what is
+ * checked can't change before the volume exists. */
+static NTSTATUS claim_lower(wl_volume* vol, const winluks_open_request* req) {
     if (!(req->flags & WINLUKS_OPEN_NO_LOCK)) {
-        Status = lock_lower(vol);
+        NTSTATUS Status = lock_lower(vol);
+
         if (!NT_SUCCESS(Status))
-            goto end;
+            return Status;
     }
 
-    if (!vol->detached_header)
-        Status = check_header(vol, vol->header_offset);
-    else
-        Status = check_not_foreign(vol);
-    if (!NT_SUCCESS(Status))
-        goto end;
+    return vol->detached_header ? check_not_foreign(vol) : check_header(vol, vol->header_offset);
+}
+
+// the AES-NI and the software paths must agree on this key, too
+static bool hardware_agrees(wl_volume* vol) {
+    uint8_t* t = ExAllocatePoolWithTag(NonPagedPoolNx, 3 * 4096, WL_TAG);
+    bool same;
+
+    if (!t)
+        return false;
+
+    for (int i = 0; i < 4096; i++)
+        t[i] = (uint8_t)(i * 31 + 5);
+
+    wl_crypt(vol, true, 1234 << 9, t, t + 8192, 4096);
+
+    // wl_crypt adds iv_tweak; compare against the software result with the same IV
+    wl_crypt_iv(vol, true, 1234 + vol->iv_tweak, t, t + 4096, 4096, false);
+
+    same = RtlCompareMemory(t + 4096, t + 8192, 4096) == 4096;
+    if (!same)
+        LOG("volume %lu: AES-NI result differs from software: using software\n", vol->number);
+
+    RtlSecureZeroMemory(t, 3 * 4096);
+    ExFreePoolWithTag(t, WL_TAG);
+
+    return same;
+}
+
+static NTSTATUS set_up_crypto(wl_volume* vol, const winluks_open_request* req) {
+    bool on;
+    int r;
 
     vol->work = alloc_work();
     vol->crypto = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(luks_crypto_ctx), WL_TAG);
-    if (!vol->work || !vol->crypto) {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto end;
-    }
+    if (!vol->work || !vol->crypto)
+        return STATUS_INSUFFICIENT_RESOURCES;
 
-    {
-        // no interrupts during the key schedule either, for the reason wl_crypt_iv gives
-        bool on = wl_stop_interrupts();
-        int r;
+    // no interrupts during the key schedule either, for the reason wl_crypt_iv gives
+    on = wl_stop_interrupts();
+    r = luks_crypto_init(vol->crypto, LUKS_CIPHER_AES, req->mode, req->sector_size, req->key, req->key_len);
+    wl_allow_interrupts(on);
 
-        r = luks_crypto_init(vol->crypto, LUKS_CIPHER_AES, req->mode, req->sector_size, req->key, req->key_len);
-        wl_allow_interrupts(on);
-
-        if (r != LUKS_CRYPTO_OK) {
-            Status = STATUS_INVALID_PARAMETER;
-            goto end;
-        }
-    }
+    if (r != LUKS_CRYPTO_OK)
+        return STATUS_INVALID_PARAMETER;
 
     vol->key_bits = vol->crypto->key_bits;
+    vol->hw_aes = vol->hw_aes && hardware_agrees(vol);
 
-    // the AES-NI and the software paths must agree on this key, too
-    if (vol->hw_aes) {
-        uint8_t* t = ExAllocatePoolWithTag(NonPagedPoolNx, 3 * 4096, WL_TAG);
+    return STATUS_SUCCESS;
+}
 
-        if (t) {
-            for (int i = 0; i < 4096; i++)
-                t[i] = (uint8_t)(i * 31 + 5);
+// everything before others can see the volume
+static NTSTATUS prepare_volume(wl_volume* vol, const winluks_open_request* req) {
+    PDEVICE_OBJECT devobj = vol->devobj;
+    NTSTATUS Status;
 
-            wl_crypt(vol, true, 1234 << 9, t, t + 8192, 4096);
+    Status = look_at_lower(vol);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-            // wl_crypt adds iv_tweak; compare against the software result with the same IV
-            wl_crypt_iv(vol, true, 1234 + vol->iv_tweak, t, t + 4096, 4096, false);
+    Status = lay_out(vol, req);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-            if (RtlCompareMemory(t + 4096, t + 8192, 4096) != 4096) {
-                LOG("volume %lu: AES-NI result differs from software: using software\n", vol->number);
-                vol->hw_aes = false;
-            }
+    Status = claim_lower(vol, req);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
-            RtlSecureZeroMemory(t, 3 * 4096);
-            ExFreePoolWithTag(t, WL_TAG);
-        } else
-            vol->hw_aes = false;
-    }
+    Status = set_up_crypto(vol, req);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     devobj->Flags |= DO_DIRECT_IO;
     devobj->AlignmentRequirement = vol->lower_dev->AlignmentRequirement;
@@ -1494,106 +1493,209 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
 
     Status = wl_set_device_sd(devobj, false);
     if (!NT_SUCCESS(Status))
-        goto end;
+        return Status;
 
-    Status = wl_start_workers(vol);
-    if (!NT_SUCCESS(Status))
-        goto end;
+    return wl_start_workers(vol);
+}
 
-    // the same container twice (or two clones with one UUID) would confuse the mount manager
-    lock_list_exclusive();
+// Whether the volume may join those in the list, whose lock is held. The same container twice (or two clones with one
+// UUID) would confuse the mount manager.
+static NTSTATUS check_joining(const wl_volume* vol) {
+    if (is_open_already(vol->lower_base))
+        return STATUS_DEVICE_BUSY;
 
-    for (le = wl.volumes.Flink; le != &wl.volumes; le = le->Flink) {
-        wl_volume* v = CONTAINING_RECORD(le, wl_volume, list_entry);
+    for (LIST_ENTRY* le = wl.volumes.Flink; le != &wl.volumes; le = le->Flink)
+        if (RtlCompareMemory(CONTAINING_RECORD(le, wl_volume, list_entry)->uuid, vol->uuid, 16) == 16)
+            return STATUS_OBJECT_NAME_COLLISION;
 
-        if (v->lower_base == vol->lower_base) {
-            Status = STATUS_DEVICE_BUSY;
-            break;
-        }
-
-        if (RtlCompareMemory(v->uuid, vol->uuid, 16) == 16) {
-            Status = STATUS_OBJECT_NAME_COLLISION;
-            break;
-        }
-    }
-
-    if (NT_SUCCESS(Status) && wl.shutting_down)
-        Status = STATUS_SYSTEM_SHUTDOWN;
+    if (wl.shutting_down)
+        return STATUS_SYSTEM_SHUTDOWN;
 
     // power.c sets leaving_s0 before it looks at the list: one of us sees the other
-    if (NT_SUCCESS(Status) && InterlockedCompareExchange(&wl.leaving_s0, 0, 0))
-        Status = STATUS_POWER_STATE_INVALID;
+    if (InterlockedCompareExchange(&wl.leaving_s0, 0, 0))
+        return STATUS_POWER_STATE_INVALID;
 
+    return STATUS_SUCCESS;
+}
+
+/* After this a close, a power transition or a removal can find the volume. Its teardown waits until the open is done
+ * with it (the rundown), and the object outlives a teardown of our own (the reference). */
+static NTSTATUS join_list(wl_volume* vol) {
+    NTSTATUS Status;
+
+    lock_list_exclusive();
+
+    Status = check_joining(vol);
     if (NT_SUCCESS(Status)) {
-        /* From here on a close, a power transition or a removal can find the volume. Its
-         * teardown waits until the open is done with it (the rundown), and the object outlives
-         * a teardown of our own (the reference). */
-        ObReferenceObject(devobj);
+        ObReferenceObject(vol->devobj);
         ExAcquireRundownProtection(&vol->rundown);
         InsertTailList(&wl.volumes, &vol->list_entry);
         wl.num_volumes++;
         wl_update_unload();
-        inserted = true;
     }
 
     unlock_list();
 
-    if (!NT_SUCCESS(Status)) {
+    if (!NT_SUCCESS(Status))
         LOG("volume %lu: not opened (%08lx)\n", vol->number, Status);
-        goto end;
-    }
 
-    devobj->Flags &= ~DO_DEVICE_INITIALIZING;
+    return Status;
+}
 
-    /* An open either works fully or not at all: without the PnP notification removing the disk
-     * wouldn't be handled; without the mount manager knowing the volume it would have no drive
-     * letter or volume name. Both can fail for want of memory: undo the open then. */
+/* An open either works fully or not at all: without the PnP notification removing the disk
+ * wouldn't be handled; without the mount manager knowing the volume it would have no drive
+ * letter or volume name. Both can fail for want of memory: the open is undone then. */
+static NTSTATUS announce_volume(wl_volume* vol) {
+    NTSTATUS Status;
+
     Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, vol->lower_fo, wl.drvobj, pnp_callback, vol,
                                             &vol->pnp_notify);
     if (!NT_SUCCESS(Status)) {
         LOG("volume %lu: IoRegisterPlugPlayNotification returned %08lx\n", vol->number, Status);
         vol->pnp_notify = NULL;
-    } else {
-        for (int tries = 0; ; tries++) {
-            Status = mountmgr_arrival(vol);
-            if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 9)
-                break;
-            sleep_ms(50);
-        }
 
-        if (!NT_SUCCESS(Status))
-            LOG("volume %lu: IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION returned %08lx\n", vol->number, Status);
+        return Status;
     }
 
-    if (!NT_SUCCESS(Status)) {
-        NTSTATUS open_status = Status;
-
-        ExReleaseRundownProtection(&vol->rundown);
-
-        // nothing is mounted yet, so a forced teardown doesn't fail; vol is gone afterwards
-        Status = wl_teardown(vol, true, false, false);
-        if (!NT_SUCCESS(Status))
-            LOG("volume %lu: undoing the open: %08lx\n", vol->number, Status);
-
-        ObDereferenceObject(devobj);
-        Status = open_status;
-        goto end;
+    for (int tries = 0; ; tries++) {
+        Status = mountmgr_arrival(vol);
+        if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 9)
+            break;
+        sleep_ms(50);
     }
 
-    LOG("volume %lu: opened %wZ: LUKS%u, mode %u, %u-bit key, %lu/%lu-byte sectors, payload %I64x+%I64x%s%s%s%s\n", vol->number,
-        &vol->lower_path, vol->luks_version, vol->mode, vol->key_bits, vol->enc_sector_size, vol->sector_size, vol->payload_offset,
-        vol->length, vol->readonly ? ", read-only" : "", vol->discards ? (vol->lower_trim ? ", discards" : ", discards (the disk has no TRIM)") : "", vol->lock_handle ? ", locked" : "",
+    if (!NT_SUCCESS(Status))
+        LOG("volume %lu: IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION returned %08lx\n", vol->number, Status);
+
+    return Status;
+}
+
+static void log_opened(const wl_volume* vol) {
+    const char* discards = !vol->discards ? "" : vol->lower_trim ? ", discards" : ", discards (the disk has no TRIM)";
+
+    LOG("volume %lu: opened %wZ: LUKS%u, mode %u, %u-bit key, %lu/%lu-byte sectors, payload %I64x+%I64x%s%s%s%s\n",
+        vol->number, &vol->lower_path, vol->luks_version, vol->mode, vol->key_bits, vol->enc_sector_size, vol->sector_size,
+        vol->payload_offset, vol->length, vol->readonly ? ", read-only" : "", discards, vol->lock_handle ? ", locked" : "",
         vol->hw_aes ? ", AES-NI" : "");
+}
 
-    reply = Irp->AssociatedIrp.SystemBuffer;
-    RtlZeroMemory(reply, sizeof(winluks_open_reply));
-    reply->volume_number = vol->number;
-    reply->sector_size = vol->sector_size;
-    reply->length = vol->length;
-    RtlCopyMemory(reply->device_name, vol->devname.Buffer, vol->devname.Length);
+// The volume is in the list. After an error it's gone.
+static NTSTATUS finish_open(wl_volume* vol, winluks_open_reply* reply) {
+    PDEVICE_OBJECT devobj = vol->devobj;
+    NTSTATUS Status, undone;
+
+    devobj->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    Status = announce_volume(vol);
+    if (NT_SUCCESS(Status)) {
+        log_opened(vol);
+
+        RtlZeroMemory(reply, sizeof(winluks_open_reply));
+        reply->volume_number = vol->number;
+        reply->sector_size = vol->sector_size;
+        reply->length = vol->length;
+        RtlCopyMemory(reply->device_name, vol->devname.Buffer, vol->devname.Length);
+    }
 
     ExReleaseRundownProtection(&vol->rundown);
+
+    if (!NT_SUCCESS(Status)) {
+        // nothing is mounted yet, so a forced teardown doesn't fail; vol is gone afterwards
+        undone = wl_teardown(vol, true, false, false);
+        if (!NT_SUCCESS(undone))
+            LOG("undoing the open: %08lx\n", undone);
+    }
+
     ObDereferenceObject(devobj);
+
+    return Status;
+}
+
+static NTSTATUS open_volume(const winluks_open_request* req, winluks_open_reply* reply) {
+    PFILE_OBJECT fo = NULL;
+    PDEVICE_OBJECT lower_dev = NULL, devobj;
+    UNICODE_STRING path = { 0 };
+    wl_volume* vol = NULL;
+    NTSTATUS Status;
+
+    Status = wl_ensure_selftest();
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    /* Not while Windows can hibernate (fast startup, whose "shut down" hibernates the kernel,
+     * needs that too): the volume would stay mounted, and its key would be written to the
+     * hibernation file. Nothing overrides this; that volumes are closed before a hibernation
+     * (power.c) is for one that is turned on while they're open. And no opens while the system is on
+     * its way out of S0 (power.c closes everything then). */
+    if (InterlockedCompareExchange(&wl.leaving_s0, 0, 0) || wl_hibernation_possible())
+        return STATUS_POWER_STATE_INVALID;
+
+    Status = check_request(req);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = copy_path(req, &path);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    // direct device open: no file system gets mounted for this one
+    Status = IoGetDeviceObjectPointer(&path, FILE_READ_ATTRIBUTES, &fo, &lower_dev);
+    if (NT_SUCCESS(Status)) {
+        Status = check_lower(fo);
+        if (NT_SUCCESS(Status))
+            Status = create_volume(req, &path, &fo, lower_dev, &vol);
+    } else
+        LOG("IoGetDeviceObjectPointer(%wZ) returned %08lx\n", &path, Status);
+
+    // (what the volume hasn't taken over)
+    if (fo)
+        ObDereferenceObject(fo);
+
+    if (path.Buffer)
+        ExFreePoolWithTag(path.Buffer, WL_TAG);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = prepare_volume(vol, req);
+    if (NT_SUCCESS(Status))
+        Status = join_list(vol);
+
+    if (!NT_SUCCESS(Status)) {
+        devobj = vol->devobj;
+        free_volume_resources(vol);
+        IoDeleteDevice(devobj);
+
+        return Status;
+    }
+
+    return finish_open(vol, reply);
+}
+
+NTSTATUS wl_ioctl_open(PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG len = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
+    void* buf = Irp->AssociatedIrp.SystemBuffer;
+    winluks_open_request* req;
+    NTSTATUS Status;
+
+    if (len != sizeof(winluks_open_request) ||
+        IrpSp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(winluks_open_reply)) {
+        RtlSecureZeroMemory(buf, len);
+        return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    }
+
+    // copy the request (it holds the key) out of the system buffer and wipe that
+    req = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(winluks_open_request), WL_TAG);
+    if (req)
+        RtlCopyMemory(req, buf, sizeof(winluks_open_request));
+
+    RtlSecureZeroMemory(buf, sizeof(winluks_open_request));
+
+    if (!req)
+        return wl_complete(Irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+
+    Status = open_volume(req, buf);
 
     RtlSecureZeroMemory(req, sizeof(winluks_open_request));
     ExFreePoolWithTag(req, WL_TAG);
@@ -1601,26 +1703,7 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     // the key schedule and the AES-NI check ran on this (the caller's) stack
     luks_burn_stack();
 
-    return wl_complete(Irp, STATUS_SUCCESS, sizeof(winluks_open_reply));
-
-end:
-    if (vol && !inserted) {
-        free_volume_resources(vol);
-        IoDeleteDevice(devobj);
-    }
-
-    if (fo)
-        ObDereferenceObject(fo);
-
-    if (path.Buffer)
-        ExFreePoolWithTag(path.Buffer, WL_TAG);
-
-    RtlSecureZeroMemory(req, sizeof(winluks_open_request));
-    ExFreePoolWithTag(req, WL_TAG);
-
-    luks_burn_stack();
-
-    return wl_complete(Irp, Status, 0);
+    return wl_complete(Irp, Status, NT_SUCCESS(Status) ? sizeof(winluks_open_reply) : 0);
 }
 
 /* ------------------------------------------------------------------------

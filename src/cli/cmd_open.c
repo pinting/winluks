@@ -92,376 +92,437 @@ static const char* foreign_start(wl_reader* dev, const luks_header* hdr) {
     return luks_foreign_signature(probe, len, dev->sector, dev->size, hdr->uuid);
 }
 
-int cmd_open(int argc, WCHAR** argv) {
-    open_opts o;
-    WCHAR nt_path[MAX_PATH];
-    wl_reader dev, hrd;
-    luks_header* hdr = NULL;
-    uint8_t* pass = NULL;
-    uint8_t* key = NULL;
-    size_t passlen = 0, passcap = MAX_KEYFILE;
-    uint32_t key_len = 0;
-    int slot_used = -1, r, i;
-    winluks_open_request* req = NULL;
-    winluks_open_reply reply;
-    HANDLE ctl = INVALID_HANDLE_VALUE;
-    DWORD err;
-    uint64_t payload_length;
-    bool have_dev = false;
+// false: the arguments make no sense
+static bool parse_options(int argc, WCHAR** argv, open_opts* o) {
+    const struct { const WCHAR* name; bool* set; } switches[] = {
+        { L"--no-letter", &o->no_letter },
+        { L"--readonly", &o->readonly },
+        { L"-r", &o->readonly },
+        { L"--allow-discards", &o->discards },
+        { L"--test-passphrase", &o->test_only },
+        { L"--no-lock", &o->no_lock },
+        { L"--json", &o->json },
+    };
 
-    memset(&o, 0, sizeof(o));
-    o.key_slot = -1;
+    memset(o, 0, sizeof(*o));
+    o->key_slot = -1;
 
-    for (i = 0; i < argc; i++) {
+    for (int i = 0; i < argc; i++) {
         const WCHAR* a = argv[i];
+        const WCHAR* value = i + 1 < argc ? argv[i + 1] : NULL;
+        size_t k = 0;
 
-        if (!wcscmp(a, L"--letter") && i + 1 < argc) {
-            const WCHAR* l = argv[++i];
+        while (k < ARRAYSIZE(switches) && wcscmp(a, switches[k].name))
+            k++;
 
-            if (!iswalpha(l[0]) || (l[1] && (l[1] != L':' || l[2]))) {
-                cli_usage();
-                return EXIT_USAGE;
-            }
-            o.letter = towupper(l[0]);
-        } else if (!wcscmp(a, L"--no-letter"))
-            o.no_letter = true;
-        else if (!wcscmp(a, L"--readonly") || !wcscmp(a, L"-r"))
-            o.readonly = true;
-        else if (!wcscmp(a, L"--allow-discards"))
-            o.discards = true;
-        else if (!wcscmp(a, L"--key-file") && i + 1 < argc)
-            o.key_file = argv[++i];
-        else if (!wcscmp(a, L"--keyfile-offset") && i + 1 < argc) {
-            if (!cli_parse_u64(argv[++i], &o.keyfile_offset)) {
-                cli_usage();
-                return EXIT_USAGE;
-            }
-        } else if (!wcscmp(a, L"--keyfile-size") && i + 1 < argc) {
-            if (!cli_parse_u64(argv[++i], &o.keyfile_size) || o.keyfile_size > MAX_KEYFILE) {
-                cli_usage();
-                return EXIT_USAGE;
-            }
-        } else if (!wcscmp(a, L"--key-slot") && i + 1 < argc) {
+        if (k < ARRAYSIZE(switches)) {
+            *switches[k].set = true;
+            continue;
+        }
+
+        if (a[0] != L'-' || a[1] != L'-') {
+            if (o->device)
+                return false;
+
+            o->device = a;
+            continue;
+        }
+
+        if (!value)
+            return false;
+        i++;
+
+        if (!wcscmp(a, L"--letter")) {
+            if (!iswalpha(value[0]) || (value[1] && (value[1] != L':' || value[2])))
+                return false;
+
+            o->letter = towupper(value[0]);
+        } else if (!wcscmp(a, L"--key-file"))
+            o->key_file = value;
+        else if (!wcscmp(a, L"--header"))
+            o->header = value;
+        else if (!wcscmp(a, L"--keyfile-offset")) {
+            if (!cli_parse_u64(value, &o->keyfile_offset))
+                return false;
+        } else if (!wcscmp(a, L"--keyfile-size")) {
+            if (!cli_parse_u64(value, &o->keyfile_size) || o->keyfile_size > MAX_KEYFILE)
+                return false;
+        } else if (!wcscmp(a, L"--key-slot")) {
             uint64_t v;
 
-            if (!cli_parse_u64(argv[++i], &v) || v >= LUKS_MAX_KEYSLOTS) {
-                cli_usage();
-                return EXIT_USAGE;
-            }
-            o.key_slot = (int)v;
-        } else if (!wcscmp(a, L"--header") && i + 1 < argc)
-            o.header = argv[++i];
-        else if (!wcscmp(a, L"--test-passphrase"))
-            o.test_only = true;
-        else if (!wcscmp(a, L"--no-lock"))
-            o.no_lock = true;
-        else if (!wcscmp(a, L"--json"))
-            o.json = true;
-        else if (a[0] == L'-' && a[1] == L'-') {
-            cli_usage();
-            return EXIT_USAGE;
-        } else if (!o.device)
-            o.device = a;
-        else {
-            cli_usage();
-            return EXIT_USAGE;
-        }
+            if (!cli_parse_u64(value, &v) || v >= LUKS_MAX_KEYSLOTS)
+                return false;
+
+            o->key_slot = (int)v;
+        } else
+            return false;
     }
 
-    if (!o.device || (o.no_letter && o.letter)) {
-        cli_usage();
-        return EXIT_USAGE;
-    }
+    return o->device && !(o->no_letter && o->letter);
+}
 
-    err = wl_enable_privilege(L"SeManageVolumePrivilege");
-    if (err && !o.test_only) {
-        fprintf(stderr, "winluks: this needs an elevated administrator (SeManageVolumePrivilege)\n");
-        return EXIT_ERROR;
-    }
+// what one run of the command has at hand
+typedef struct {
+    open_opts o;
+    WCHAR nt_path[MAX_PATH];
+    wl_reader dev, hrd; // the device, and where its header is (the same, but with --header)
+    bool have_dev;
+    luks_header* hdr;
+    uint64_t payload_length; // 0: all there is
+    uint8_t* key;
+    uint32_t key_len;
+    HANDLE ctl;
+} opening;
 
-    /* Before asking for the passphrase: the driver would refuse anyway. (WINLUKS_TEST_SKIP_POWER_CHECK
-     * leaves the refusal to the driver, so the tests can check that it does refuse.) */
-    if (!o.test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_POWER_CHECK") && wl_hibernation_on()) {
-        cli_hibernation_message();
-        return EXIT_ERROR;
-    }
+static void close_device(opening* c) {
+    if (!c->have_dev)
+        return;
 
-    hdr = calloc(1, sizeof(luks_header));
-    if (!hdr)
-        return EXIT_ERROR;
+    if (c->o.header)
+        wl_reader_close(&c->hrd);
+    wl_reader_close(&c->dev);
+    c->have_dev = false;
+}
 
-    r = cli_load_header(o.device, o.header, nt_path, &dev, &hrd, hdr);
-    if (r)
-        goto end;
-    have_dev = true;
+// Before asking for the passphrase: what the driver would refuse anyway. (WINLUKS_TEST_SKIP_... leaves the refusal to
+// the driver, so the tests can check that it does refuse.)
+static int check_device(opening* c) {
+    const open_opts* o = &c->o;
+    const luks_header* hdr = c->hdr;
+    const char* what;
 
-    // the driver's rule too, like the one above
-    if (!o.test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_REMOVABLE_CHECK") && wl_removable_refused(dev.h)) {
+    if (!o->test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_REMOVABLE_CHECK") && wl_removable_refused(c->dev.h)) {
         cli_removable_message();
-        r = EXIT_ERROR;
-        goto end;
+        return EXIT_ERROR;
     }
 
     /* A detached header can't tell whether the device is the right one; one that holds a
      * partition table or a file system certainly isn't (disk numbers change when disks come
      * and go). The driver checks this too. */
-    if (o.header && !_wgetenv(L"WINLUKS_TEST_SKIP_DEVICE_CHECK")) {
-        const char* what = foreign_start(&dev, hdr);
+    if (o->header && !_wgetenv(L"WINLUKS_TEST_SKIP_DEVICE_CHECK")) {
+        what = foreign_start(&c->dev, hdr);
 
         if (what) {
             fprintf(stderr, "winluks: %ls holds %s, not the data of this container: wrong device? (Disk numbers "
                     "change when disks are added or removed; PARTUUID=<partition GUID> names a GPT partition for good.)\n",
-                    o.device, what);
-            r = EXIT_UNSUPPORTED;
-            goto end;
+                    o->device, what);
+            return EXIT_UNSUPPORTED;
         }
     }
 
     /* Only the second copy of a LUKS2 header is good. Either the first one is damaged, or the disk was
      * formatted with something that left the second one alone (exFAT does): opening the old container
      * then, and writing to it, would destroy what is there now. */
-    if (!o.header && hdr->version == 2 && !hdr->primary_valid) {
-        const char* what = foreign_start(&dev, hdr);
+    if (!o->header && hdr->version == 2 && !hdr->primary_valid) {
+        what = foreign_start(&c->dev, hdr);
 
         if (what) {
             fprintf(stderr, "winluks: %ls holds %s now; of the LUKS container that was there before only the second copy of "
-                    "the header is left\n", o.device, what);
-            r = EXIT_UNSUPPORTED;
-            goto end;
+                    "the header is left\n", o->device, what);
+            return EXIT_UNSUPPORTED;
         }
     }
 
     if (hdr->unsupported[0]) {
         fprintf(stderr, "winluks: unsupported LUKS container: %s\n", hdr->unsupported);
-        r = EXIT_UNSUPPORTED;
-        goto end;
+        return EXIT_UNSUPPORTED;
     }
 
-    // the data area, checked against the data device
-    if (hdr->payload_offset >= dev.size) {
+    return EXIT_OK;
+}
+
+// "plain" IVs are the sector number truncated to 32 bits, as in dm-crypt: past 2 TiB they repeat. That is the format
+// (Linux reads and writes such containers the same way), so it's opened, but with a word on what it means.
+static void warn_of_short_ivs(const luks_header* hdr, uint64_t len) {
+    const char* dash = strrchr(hdr->cipher_spec, '-');
+
+    if (!hdr->iv_32bit || hdr->iv_tweak + (len >> 9) <= 0x100000000ULL)
+        return;
+
+    fprintf(stderr, "winluks: warning: %s repeats its IVs every 2 TiB, so this container's data past 2 TiB is "
+            "less well protected (as on Linux); re-encrypting it with %.*s-plain64 avoids that\n", hdr->cipher_spec,
+            (int)(dash ? dash - hdr->cipher_spec : 0), hdr->cipher_spec);
+}
+
+// the data area, checked against the data device
+static int find_data(opening* c) {
+    const luks_header* hdr = c->hdr;
+    uint64_t room, len;
+
+    if (hdr->payload_offset >= c->dev.size) {
         fprintf(stderr, "winluks: the data area starts beyond the end of the device\n");
-        r = EXIT_UNSUPPORTED;
-        goto end;
+        return EXIT_UNSUPPORTED;
     }
 
-    if (hdr->payload_length) {
-        if (hdr->payload_length > dev.size - hdr->payload_offset) {
-            fprintf(stderr, "winluks: the data area extends beyond the end of the device\n");
-            r = EXIT_UNSUPPORTED;
-            goto end;
+    room = c->dev.size - hdr->payload_offset;
+
+    if (hdr->payload_length > room) {
+        fprintf(stderr, "winluks: the data area extends beyond the end of the device\n");
+        return EXIT_UNSUPPORTED;
+    }
+
+    c->payload_length = hdr->payload_length;
+    len = c->payload_length ? c->payload_length : room & ~((uint64_t)hdr->sector_size - 1);
+
+    if (len == 0) {
+        fprintf(stderr, "winluks: the data area is empty\n");
+        return EXIT_UNSUPPORTED;
+    }
+
+    warn_of_short_ivs(hdr, len);
+
+    return EXIT_OK;
+}
+
+// from the key file, or from whoever sits there
+static int get_passphrase(const open_opts* o, uint8_t* pass, size_t* len) {
+    char prompt[128];
+
+    if (o->key_file)
+        return cli_read_keyfile(o->key_file, o->keyfile_offset, o->keyfile_size, pass, len) ? EXIT_ERROR : EXIT_OK;
+
+    snprintf(prompt, sizeof(prompt), "Enter passphrase for %ls: ", o->device);
+
+    return cli_read_passphrase(prompt, pass, len) ? EXIT_ERROR : EXIT_OK;
+}
+
+static int unlock(opening* c) {
+    uint8_t* pass = luks_secure_alloc(MAX_KEYFILE);
+    size_t len = 0;
+    int slot = -1, r;
+
+    c->key = luks_secure_alloc(LUKS_MAX_KEY);
+    r = pass && c->key ? get_passphrase(&c->o, pass, &len) : EXIT_ERROR;
+
+    if (r == EXIT_OK) {
+        r = luks_unlock(c->hdr, wl_reader_read, &c->hrd, pass, len, c->o.key_slot, c->key, &c->key_len, &slot);
+        luks_burn_stack(); // the KDF's and the AF merge's leftovers below this frame
+
+        if (r == LUKS_ERR_NOKEY) {
+            fprintf(stderr, "winluks: no key available with this passphrase\n");
+            r = EXIT_BADPASS;
+        } else if (r != LUKS_OK) {
+            fprintf(stderr, "winluks: unlocking failed: %s\n", luks_strerror(r));
+            r = r == LUKS_ERR_UNSUPPORTED ? EXIT_UNSUPPORTED : EXIT_ERROR;
+        } else {
+            if (c->o.test_only)
+                printf("key slot %d unlocked\n", slot);
+            r = EXIT_OK;
         }
-        payload_length = hdr->payload_length;
-    } else
-        payload_length = 0;
-
-    {
-        uint64_t len = payload_length ? payload_length : (dev.size - hdr->payload_offset) & ~((uint64_t)hdr->sector_size - 1);
-
-        if (len == 0) {
-            fprintf(stderr, "winluks: the data area is empty\n");
-            r = EXIT_UNSUPPORTED;
-            goto end;
-        }
-
-        // "plain" IVs are the sector number truncated to 32 bits, as in dm-crypt: past 2 TiB they
-        // repeat. That is the format (Linux reads and writes such containers the same way), so
-        // open it, but say what it means.
-        if (hdr->iv_32bit && hdr->iv_tweak + (len >> 9) > 0x100000000ULL)
-            fprintf(stderr, "winluks: warning: %s repeats its IVs every 2 TiB, so this container's data past 2 TiB is "
-                    "less well protected (as on Linux); re-encrypting it with %.*s-plain64 avoids that\n", hdr->cipher_spec,
-                    (int)(strrchr(hdr->cipher_spec, '-') ? strrchr(hdr->cipher_spec, '-') - hdr->cipher_spec : 0), hdr->cipher_spec);
     }
 
-    pass = luks_secure_alloc(passcap);
-    key = luks_secure_alloc(LUKS_MAX_KEY);
-    if (!pass || !key) {
-        r = EXIT_ERROR;
-        goto end;
+    luks_secure_free(pass, MAX_KEYFILE); // (which wipes it)
+
+    return r;
+}
+
+static uint32_t choose_flags(const opening* c) {
+    uint32_t flags = 0;
+
+    if (c->o.readonly)
+        flags |= WINLUKS_OPEN_READONLY;
+    if (c->o.discards || c->hdr->persistent_allow_discards)
+        flags |= WINLUKS_OPEN_ALLOW_DISCARDS;
+    if (c->o.header)
+        flags |= WINLUKS_OPEN_DETACHED_HEADER;
+    if (c->o.no_lock)
+        flags |= WINLUKS_OPEN_NO_LOCK;
+    if (c->hdr->iv_32bit)
+        flags |= WINLUKS_OPEN_IV_32BIT;
+
+    return flags;
+}
+
+static void explain_refusal(const opening* c, DWORD err) {
+    switch (err) {
+        case ERROR_BUSY:
+            fprintf(stderr, "winluks: %ls is in use (or already open): close programs using it and try again\n", c->nt_path);
+            break;
+        case ERROR_ALREADY_EXISTS:
+        case ERROR_DUP_NAME:
+            fprintf(stderr, "winluks: a container with this UUID is already open\n");
+            break;
+        case ERROR_UNRECOGNIZED_VOLUME:
+            if (c->o.header)
+                fprintf(stderr, "winluks: the driver found a partition table, a file system or another container on %ls: "
+                        "it isn't the data of this container\n", c->nt_path);
+            else
+                fprintf(stderr, "winluks: the driver didn't find the LUKS header it was told about\n");
+            break;
+        case ERROR_MEDIA_CHANGED:   // STATUS_MEDIA_CHANGED: the name now leads to another device
+            fprintf(stderr, "winluks: %ls changed while it was being opened (a disk added or removed?): try again\n", c->nt_path);
+            break;
+        case ERROR_NOT_READY:       // STATUS_POWER_STATE_INVALID among others
+            if (wl_hibernation_on())
+                cli_hibernation_message();
+            else
+                cli_print_error("the driver refused to open the container (if Windows is going to sleep or hibernate, "
+                                "open it when it's back)", err);
+            break;
+        case ERROR_ACCESS_DISABLED_BY_POLICY:   // STATUS_ACCESS_DISABLED_BY_POLICY_DEFAULT
+            cli_removable_message();
+            break;
+        default:
+            cli_print_error("the driver refused to open the container", err);
+            break;
     }
+}
 
-    if (o.key_file) {
-        if (cli_read_keyfile(o.key_file, o.keyfile_offset, o.keyfile_size, pass, &passlen)) {
-            r = EXIT_ERROR;
-            goto end;
-        }
-    } else {
-        char prompt[128];
+// has the driver open the container; the key is wiped, whatever comes of it
+static int ask_driver(opening* c, winluks_open_reply* reply) {
+    const luks_header* hdr = c->hdr;
+    winluks_open_request* req;
+    DWORD err;
+    int r;
 
-        snprintf(prompt, sizeof(prompt), "Enter passphrase for %ls: ", o.device);
-        if (cli_read_passphrase(prompt, pass, &passlen)) {
-            r = EXIT_ERROR;
-            goto end;
-        }
-    }
+    if (wcslen(c->nt_path) >= WINLUKS_MAX_PATH)
+        return EXIT_USAGE;
 
-    r = luks_unlock(hdr, wl_reader_read, &hrd, pass, passlen, o.key_slot, key, &key_len, &slot_used);
-    luks_burn_stack();          // the KDF's and the AF merge's leftovers below this frame
-    luks_wipe(pass, passcap);
-
-    if (r == LUKS_ERR_NOKEY) {
-        fprintf(stderr, "winluks: no key available with this passphrase\n");
-        r = EXIT_BADPASS;
-        goto end;
-    } else if (r != LUKS_OK) {
-        fprintf(stderr, "winluks: unlocking failed: %s\n", luks_strerror(r));
-        r = r == LUKS_ERR_UNSUPPORTED ? EXIT_UNSUPPORTED : EXIT_ERROR;
-        goto end;
-    }
-
-    if (o.test_only) {
-        printf("key slot %d unlocked\n", slot_used);
-        r = EXIT_OK;
-        goto end;
-    }
-
-    // the driver opens the device itself (and locks it); let go of ours
-    if (o.header)
-        wl_reader_close(&hrd);
-    wl_reader_close(&dev);
-    have_dev = false;
+    r = cli_need_control(&c->ctl);
+    if (r)
+        return r;
 
     req = luks_secure_alloc(sizeof(winluks_open_request));
-    if (!req) {
-        r = EXIT_ERROR;
-        goto end;
-    }
+    if (!req)
+        return EXIT_ERROR;
 
     req->abi_version = WINLUKS_ABI_VERSION;
-    req->flags = (o.readonly ? WINLUKS_OPEN_READONLY : 0) | ((o.discards || hdr->persistent_allow_discards) ? WINLUKS_OPEN_ALLOW_DISCARDS : 0) |
-                 (o.header ? WINLUKS_OPEN_DETACHED_HEADER : 0) | (o.no_lock ? WINLUKS_OPEN_NO_LOCK : 0) |
-                 (hdr->iv_32bit ? WINLUKS_OPEN_IV_32BIT : 0);
+    req->flags = choose_flags(c);
     req->luks_version = (uint32_t)hdr->version;
     req->cipher = hdr->cipher;
     req->mode = hdr->mode;
     req->sector_size = hdr->sector_size;
-    req->key_len = key_len;
+    req->key_len = c->key_len;
     req->payload_offset = hdr->payload_offset;
-    req->payload_length = payload_length;
+    req->payload_length = c->payload_length;
     req->iv_tweak = hdr->iv_tweak;
     req->header_offset = (hdr->version == 2 && !hdr->primary_valid) ? hdr->hdr_size : 0;
     memcpy(req->uuid, hdr->uuid, 16);
-    memcpy(req->key, key, key_len);
-    luks_wipe(key, LUKS_MAX_KEY);
+    memcpy(req->key, c->key, c->key_len);
+    luks_wipe(c->key, LUKS_MAX_KEY);
+    wcscpy((WCHAR*)req->device_path, c->nt_path);
 
-    if (wcslen(nt_path) >= WINLUKS_MAX_PATH) {
-        r = EXIT_USAGE;
-        goto end;
-    }
-    wcscpy((WCHAR*)req->device_path, nt_path);
-
-    r = cli_need_control(&ctl);
-    if (r)
-        goto end;
-
-    err = wl_driver_open(ctl, req, &reply);
-    luks_wipe(req, sizeof(winluks_open_request));
+    err = wl_driver_open(c->ctl, req, reply);
+    luks_secure_free(req, sizeof(winluks_open_request));
     luks_burn_stack();
 
-    if (err) {
-        switch (err) {
-            case ERROR_BUSY:
-                fprintf(stderr, "winluks: %ls is in use (or already open): close programs using it and try again\n", nt_path);
-                break;
-            case ERROR_ALREADY_EXISTS:
-            case ERROR_DUP_NAME:
-                fprintf(stderr, "winluks: a container with this UUID is already open\n");
-                break;
-            case ERROR_UNRECOGNIZED_VOLUME:
-                if (o.header)
-                    fprintf(stderr, "winluks: the driver found a partition table, a file system or another container on %ls: "
-                            "it isn't the data of this container\n", nt_path);
-                else
-                    fprintf(stderr, "winluks: the driver didn't find the LUKS header it was told about\n");
-                break;
-            case ERROR_MEDIA_CHANGED:   // STATUS_MEDIA_CHANGED: the name now leads to another device
-                fprintf(stderr, "winluks: %ls changed while it was being opened (a disk added or removed?): try again\n", nt_path);
-                break;
-            case ERROR_NOT_READY:       // STATUS_POWER_STATE_INVALID among others
-                if (wl_hibernation_on())
-                    cli_hibernation_message();
-                else
-                    cli_print_error("the driver refused to open the container (if Windows is going to sleep or hibernate, "
-                                "open it when it's back)", err);
-                break;
-            case ERROR_ACCESS_DISABLED_BY_POLICY:   // STATUS_ACCESS_DISABLED_BY_POLICY_DEFAULT
-                cli_removable_message();
-                break;
-            default:
-                cli_print_error("the driver refused to open the container", err);
-                break;
-        }
+    if (!err)
+        return EXIT_OK;
 
-        r = cli_exit_code_for(err);
-        goto end;
+    explain_refusal(c, err);
+
+    return cli_exit_code_for(err);
+}
+
+static void print_opened(const open_opts* o, const winluks_open_reply* reply, WCHAR letter, const WCHAR* fsname) {
+    const WCHAR* nt_device = (const WCHAR*)reply->device_name;
+
+    if (o->json) {
+        fputs("{\"device\":", stdout);
+        cli_json_wstr(o->device);
+        if (letter)
+            printf(",\"letter\":\"%c\"", (char)letter);
+        else
+            fputs(",\"letter\":null", stdout);
+        printf(",\"volume\":%u,\"nt_device\":", reply->volume_number);
+        cli_json_wstr(nt_device);
+        fputs(",\"fs\":", stdout);
+        cli_json_wstr(fsname);
+        fputs("}\n", stdout);
+    } else if (letter)
+        printf("opened %ls as %lc: (volume %u, %ls)\n", o->device, letter, reply->volume_number,
+               fsname[0] ? fsname : L"no file system recognized");
+    else
+        printf("opened %ls as %ls (volume %u)\n", o->device, nt_device, reply->volume_number);
+}
+
+// The open volume gets its letter. Without the one that was asked for, it's closed again.
+static int show_volume(const opening* c, const winluks_open_reply* reply) {
+    WCHAR letter = 0, fsname[MAX_PATH + 1] = L"";
+    int r = assign_letter((const WCHAR*)reply->device_name, &c->o, &letter);
+
+    if (r) {
+        DWORD err = wl_driver_close(c->ctl, reply->volume_number, NULL, WINLUKS_CLOSE_FORCE);
+
+        if (err)
+            cli_print_error("closing the volume again failed", err);
+        else
+            fprintf(stderr, "winluks: closed the volume again\n");
+
+        return r;
     }
 
-    {
-        WCHAR letter = 0, root[4], fsname[MAX_PATH + 1] = L"";
+    if (letter) {
+        WCHAR root[4] = { letter, L':', L'\\', 0 };
 
-        r = assign_letter((const WCHAR*)reply.device_name, &o, &letter);
-        if (r) {
-            DWORD cerr = wl_driver_close(ctl, reply.volume_number, NULL, WINLUKS_CLOSE_FORCE);
+        wl_notify_shell(letter, true);
 
-            if (cerr)
-                cli_print_error("closing the volume again failed", cerr);
-            else
-                fprintf(stderr, "winluks: closed the volume again\n");
-            goto end;
-        }
-
-        if (letter) {
-            root[0] = letter;
-            root[1] = L':';
-            root[2] = L'\\';
-            root[3] = 0;
-
-            wl_notify_shell(letter, true);
-
-            // mounting happens on first access: find out what's there
-            if (!GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, fsname, MAX_PATH + 1))
-                fsname[0] = 0;
-
-            if (o.json) {
-                char lbuf[2] = { (char)letter, 0 };
-                fputs("{\"device\":", stdout);
-                cli_json_wstr(o.device);
-                fputs(",\"letter\":", stdout);
-                cli_json_str(lbuf);
-                printf(",\"volume\":%u,\"nt_device\":", reply.volume_number);
-                cli_json_wstr((const WCHAR*)reply.device_name);
-                fputs(",\"fs\":", stdout);
-                cli_json_wstr(fsname);
-                fputs("}\n", stdout);
-            } else {
-                printf("opened %ls as %lc: (volume %u, %ls)\n", o.device, letter, reply.volume_number, fsname[0] ? fsname : L"no file system recognized");
-            }
-        } else if (o.json) {
-            fputs("{\"device\":", stdout);
-            cli_json_wstr(o.device);
-            printf(",\"letter\":null,\"volume\":%u,\"nt_device\":", reply.volume_number);
-            cli_json_wstr((const WCHAR*)reply.device_name);
-            fputs(",\"fs\":\"\"}\n", stdout);
-        } else
-            printf("opened %ls as %ls (volume %u)\n", o.device, (const WCHAR*)reply.device_name, reply.volume_number);
+        // mounting happens on first access: find out what's there
+        if (!GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, fsname, MAX_PATH + 1))
+            fsname[0] = 0;
     }
 
-    r = EXIT_OK;
+    print_opened(&c->o, reply, letter, fsname);
 
-end:
-    if (have_dev) {
-        if (o.header)
-            wl_reader_close(&hrd);
-        wl_reader_close(&dev);
+    return EXIT_OK;
+}
+
+static int run_open(opening* c) {
+    winluks_open_reply reply;
+    int r;
+
+    c->hdr = calloc(1, sizeof(luks_header));
+    if (!c->hdr)
+        return EXIT_ERROR;
+
+    r = cli_load_header(c->o.device, c->o.header, c->nt_path, &c->dev, &c->hrd, c->hdr);
+    if (r)
+        return r;
+    c->have_dev = true;
+
+    r = check_device(c);
+    if (!r)
+        r = find_data(c);
+    if (!r)
+        r = unlock(c);
+    if (r || c->o.test_only)
+        return r;
+
+    // the driver opens the device itself (and locks it); let go of ours
+    close_device(c);
+
+    r = ask_driver(c, &reply);
+
+    return r ? r : show_volume(c, &reply);
+}
+
+int cmd_open(int argc, WCHAR** argv) {
+    opening c = { .ctl = INVALID_HANDLE_VALUE };
+    int r;
+
+    if (!parse_options(argc, argv, &c.o)) {
+        cli_usage();
+        return EXIT_USAGE;
     }
-    if (pass)
-        luks_secure_free(pass, passcap);
-    if (key)
-        luks_secure_free(key, LUKS_MAX_KEY);
-    if (req)
-        luks_secure_free(req, sizeof(winluks_open_request));
-    if (ctl != INVALID_HANDLE_VALUE)
-        CloseHandle(ctl);
-    free(hdr);
+
+    if (wl_enable_privilege(L"SeManageVolumePrivilege") && !c.o.test_only) {
+        fprintf(stderr, "winluks: this needs an elevated administrator (SeManageVolumePrivilege)\n");
+        return EXIT_ERROR;
+    }
+
+    // the driver's rule too; see check_device
+    if (!c.o.test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_POWER_CHECK") && wl_hibernation_on()) {
+        cli_hibernation_message();
+        return EXIT_ERROR;
+    }
+
+    r = run_open(&c);
+
+    close_device(&c);
+    luks_secure_free(c.key, LUKS_MAX_KEY);
+    if (c.ctl != INVALID_HANDLE_VALUE)
+        CloseHandle(c.ctl);
+    free(c.hdr);
 
     return r;
 }

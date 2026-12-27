@@ -1171,28 +1171,131 @@ static void fill_geometry(wl_volume* vol, DISK_GEOMETRY* g) {
     g->MediaType = FixedMedia;
 }
 
-static NTSTATUS out_check(PIO_STACK_LOCATION IrpSp, ULONG needed) {
-    return IrpSp->Parameters.DeviceIoControl.OutputBufferLength < needed ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+// (Structures with gaps between their fields are to be zeroed first: the caller sees those, too.)
+static NTSTATUS answer(PIRP Irp, const void* data, ULONG len) {
+    if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength < len)
+        return wl_complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
+
+    RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, data, len);
+
+    return wl_complete(Irp, STATUS_SUCCESS, len);
+}
+
+// A storage descriptor. Who has room for its header alone is told its size.
+static NTSTATUS answer_descriptor(PIRP Irp, const void* d, ULONG len) {
+    ULONG room = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
+    STORAGE_DESCRIPTOR_HEADER* header = Irp->AssociatedIrp.SystemBuffer;
+
+    if (room < sizeof(*header))
+        return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+
+    if (room < len) {
+        header->Version = len;
+        header->Size = len;
+
+        return wl_complete(Irp, STATUS_SUCCESS, sizeof(*header));
+    }
+
+    RtlCopyMemory(header, d, len);
+
+    return wl_complete(Irp, STATUS_SUCCESS, len);
+}
+
+static NTSTATUS query_device(PIRP Irp) {
+    struct {
+        STORAGE_DEVICE_DESCRIPTOR d; // (its last field is where the texts begin: they have a place of their own)
+        char vendor[sizeof(VOL_VENDOR)], product[sizeof(VOL_PRODUCT)], revision[sizeof(VOL_REVISION)];
+    } a;
+
+    RtlZeroMemory(&a, sizeof(a));
+    a.d.Version = sizeof(STORAGE_DEVICE_DESCRIPTOR);
+    a.d.Size = sizeof(a);
+    a.d.DeviceType = 0; // direct access
+    a.d.RemovableMedia = false;
+    a.d.BusType = BusTypeVirtual;
+    a.d.VendorIdOffset = (ULONG)((uint8_t*)a.vendor - (uint8_t*)&a);
+    a.d.ProductIdOffset = (ULONG)((uint8_t*)a.product - (uint8_t*)&a);
+    a.d.ProductRevisionOffset = (ULONG)((uint8_t*)a.revision - (uint8_t*)&a);
+    RtlCopyMemory(a.vendor, VOL_VENDOR, sizeof(VOL_VENDOR));
+    RtlCopyMemory(a.product, VOL_PRODUCT, sizeof(VOL_PRODUCT));
+    RtlCopyMemory(a.revision, VOL_REVISION, sizeof(VOL_REVISION));
+
+    return answer_descriptor(Irp, &a, sizeof(a));
+}
+
+static NTSTATUS query_adapter(wl_volume* vol, PIRP Irp) {
+    STORAGE_ADAPTER_DESCRIPTOR a;
+
+    RtlZeroMemory(&a, sizeof(a));
+    a.Version = sizeof(a);
+    a.Size = sizeof(a);
+    a.MaximumTransferLength = 1024 * 1024;
+    a.MaximumPhysicalPages = (1024 * 1024 / PAGE_SIZE) + 1;
+    a.AlignmentMask = vol->devobj->AlignmentRequirement;
+    a.BusType = BusTypeVirtual;
+
+    return answer_descriptor(Irp, &a, sizeof(a));
+}
+
+static NTSTATUS query_alignment(wl_volume* vol, PIRP Irp) {
+    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR a;
+
+    RtlZeroMemory(&a, sizeof(a));
+    a.Version = sizeof(a);
+    a.Size = sizeof(a);
+    a.BytesPerCacheLine = 64;
+    a.BytesPerLogicalSector = vol->sector_size;
+    a.BytesPerPhysicalSector = vol->phys_sector_size;
+
+    return answer_descriptor(Irp, &a, sizeof(a));
+}
+
+static NTSTATUS query_seek_penalty(wl_volume* vol, PIRP Irp) {
+    DEVICE_SEEK_PENALTY_DESCRIPTOR d;
+
+    RtlZeroMemory(&d, sizeof(d));
+    d.Version = sizeof(d);
+    d.Size = sizeof(d);
+    d.IncursSeekPenalty = !vol->lower_no_seek_penalty;
+
+    return answer(Irp, &d, sizeof(d));
+}
+
+static NTSTATUS query_trim(wl_volume* vol, PIRP Irp) {
+    DEVICE_TRIM_DESCRIPTOR d;
+
+    RtlZeroMemory(&d, sizeof(d));
+    d.Version = sizeof(d);
+    d.Size = sizeof(d);
+    d.TrimEnabled = vol->discards && vol->lower_trim && !vol->readonly;
+
+    return answer(Irp, &d, sizeof(d));
+}
+
+static bool is_known_property(const wl_volume* vol, STORAGE_PROPERTY_ID id) {
+    switch (id) {
+        case StorageDeviceProperty:
+        case StorageAdapterProperty:
+        case StorageAccessAlignmentProperty:
+        case StorageDeviceTrimProperty:
+            return true;
+
+        case StorageDeviceSeekPenaltyProperty:
+            return vol->lower_no_seek_penalty_known;
+
+        default:
+            return false;
+    }
 }
 
 static NTSTATUS ioctl_query_property(wl_volume* vol, PIRP Irp) {
-    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    STORAGE_PROPERTY_QUERY* q = Irp->AssociatedIrp.SystemBuffer;
-    ULONG outlen = IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
-    void* out = Irp->AssociatedIrp.SystemBuffer;
-    STORAGE_PROPERTY_ID id;
-    ULONG needed;
+    const STORAGE_PROPERTY_QUERY* q = Irp->AssociatedIrp.SystemBuffer;
+    ULONG len = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.InputBufferLength;
 
-    if (IrpSp->Parameters.DeviceIoControl.InputBufferLength < FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters))
+    if (len < FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters))
         return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
 
-    id = q->PropertyId;
-
-    if (id != StorageDeviceProperty && id != StorageAdapterProperty && id != StorageAccessAlignmentProperty &&
-        id != StorageDeviceSeekPenaltyProperty && id != StorageDeviceTrimProperty)
-        return wl_complete(Irp, STATUS_NOT_SUPPORTED, 0);
-
-    if (id == StorageDeviceSeekPenaltyProperty && !vol->lower_no_seek_penalty_known)
+    if (!is_known_property(vol, q->PropertyId))
         return wl_complete(Irp, STATUS_NOT_SUPPORTED, 0);
 
     if (q->QueryType == PropertyExistsQuery)
@@ -1201,118 +1304,72 @@ static NTSTATUS ioctl_query_property(wl_volume* vol, PIRP Irp) {
     if (q->QueryType != PropertyStandardQuery)
         return wl_complete(Irp, STATUS_NOT_SUPPORTED, 0);
 
-    switch (id) {
-        case StorageDeviceProperty: {
-            STORAGE_DEVICE_DESCRIPTOR* d = out;
-            ULONG base = FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties);
-            needed = base + sizeof(VOL_VENDOR) + sizeof(VOL_PRODUCT) + sizeof(VOL_REVISION);
+    switch (q->PropertyId) {
+        case StorageDeviceProperty:
+            return query_device(Irp);
 
-            if (outlen < sizeof(STORAGE_DESCRIPTOR_HEADER))
-                return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+        case StorageAdapterProperty:
+            return query_adapter(vol, Irp);
 
-            if (outlen < needed) {
-                d->Version = needed;
-                d->Size = needed;
-                return wl_complete(Irp, STATUS_SUCCESS, sizeof(STORAGE_DESCRIPTOR_HEADER));
-            }
+        case StorageAccessAlignmentProperty:
+            return query_alignment(vol, Irp);
 
-            RtlZeroMemory(d, needed);
-            d->Version = sizeof(STORAGE_DEVICE_DESCRIPTOR);
-            d->Size = needed;
-            d->DeviceType = 0; // direct access
-            d->RemovableMedia = false;
-            d->BusType = BusTypeVirtual;
-            d->VendorIdOffset = base;
-            RtlCopyMemory((uint8_t*)d + base, VOL_VENDOR, sizeof(VOL_VENDOR));
-            d->ProductIdOffset = base + sizeof(VOL_VENDOR);
-            RtlCopyMemory((uint8_t*)d + d->ProductIdOffset, VOL_PRODUCT, sizeof(VOL_PRODUCT));
-            d->ProductRevisionOffset = d->ProductIdOffset + sizeof(VOL_PRODUCT);
-            RtlCopyMemory((uint8_t*)d + d->ProductRevisionOffset, VOL_REVISION, sizeof(VOL_REVISION));
-
-            return wl_complete(Irp, STATUS_SUCCESS, needed);
-        }
-
-        case StorageAdapterProperty: {
-            STORAGE_ADAPTER_DESCRIPTOR* a = out;
-            needed = sizeof(STORAGE_ADAPTER_DESCRIPTOR);
-
-            if (outlen < sizeof(STORAGE_DESCRIPTOR_HEADER))
-                return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-
-            if (outlen < needed) {
-                a->Version = needed;
-                a->Size = needed;
-                return wl_complete(Irp, STATUS_SUCCESS, sizeof(STORAGE_DESCRIPTOR_HEADER));
-            }
-
-            RtlZeroMemory(a, needed);
-            a->Version = needed;
-            a->Size = needed;
-            a->MaximumTransferLength = 1024 * 1024;
-            a->MaximumPhysicalPages = (1024 * 1024 / PAGE_SIZE) + 1;
-            a->AlignmentMask = vol->devobj->AlignmentRequirement;
-            a->BusType = BusTypeVirtual;
-
-            return wl_complete(Irp, STATUS_SUCCESS, needed);
-        }
-
-        case StorageAccessAlignmentProperty: {
-            STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR* a = out;
-            needed = sizeof(STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR);
-
-            if (outlen < sizeof(STORAGE_DESCRIPTOR_HEADER))
-                return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-
-            if (outlen < needed) {
-                a->Version = needed;
-                a->Size = needed;
-                return wl_complete(Irp, STATUS_SUCCESS, sizeof(STORAGE_DESCRIPTOR_HEADER));
-            }
-
-            RtlZeroMemory(a, needed);
-            a->Version = needed;
-            a->Size = needed;
-            a->BytesPerCacheLine = 64;
-            a->BytesPerLogicalSector = vol->sector_size;
-            a->BytesPerPhysicalSector = vol->phys_sector_size;
-            a->BytesOffsetForSectorAlignment = 0;
-
-            return wl_complete(Irp, STATUS_SUCCESS, needed);
-        }
-
-        case StorageDeviceSeekPenaltyProperty: {
-            DEVICE_SEEK_PENALTY_DESCRIPTOR* d = out;
-            needed = sizeof(DEVICE_SEEK_PENALTY_DESCRIPTOR);
-
-            if (outlen < needed)
-                return wl_complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
-
-            RtlZeroMemory(d, needed);
-            d->Version = needed;
-            d->Size = needed;
-            d->IncursSeekPenalty = !vol->lower_no_seek_penalty;
-
-            return wl_complete(Irp, STATUS_SUCCESS, needed);
-        }
-
-        case StorageDeviceTrimProperty: {
-            DEVICE_TRIM_DESCRIPTOR* d = out;
-            needed = sizeof(DEVICE_TRIM_DESCRIPTOR);
-
-            if (outlen < needed)
-                return wl_complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
-
-            RtlZeroMemory(d, needed);
-            d->Version = needed;
-            d->Size = needed;
-            d->TrimEnabled = vol->discards && vol->lower_trim && !vol->readonly;
-
-            return wl_complete(Irp, STATUS_SUCCESS, needed);
-        }
+        case StorageDeviceSeekPenaltyProperty:
+            return query_seek_penalty(vol, Irp);
 
         default:
-            return wl_complete(Irp, STATUS_NOT_SUPPORTED, 0);
+            return query_trim(vol, Irp);
     }
+}
+
+// The part of a range of the volume that may be discarded, as a range of the lower device: only whole sectors, so a
+// neighbouring sector's ciphertext is never touched. False: nothing is left of it.
+static bool translate_range(const wl_volume* vol, const DEVICE_DATA_SET_RANGE* range, DEVICE_DATA_SET_RANGE* lower) {
+    uint64_t mask = (uint64_t)vol->sector_size - 1, start = (uint64_t)range->StartingOffset, end;
+
+    if (range->StartingOffset < 0 || start >= vol->length)
+        return false;
+
+    end = (start + min(range->LengthInBytes, vol->length - start)) & ~mask;
+    start = (start + mask) & ~mask;
+
+    if (end <= start)
+        return false;
+
+    lower->StartingOffset = (LONGLONG)(start + vol->payload_offset);
+    lower->LengthInBytes = end - start;
+
+    return true;
+}
+
+// Sends it to the lower device.
+static NTSTATUS trim_lower(wl_volume* vol, PIRP Irp, DEVICE_MANAGE_DATA_SET_ATTRIBUTES* trim) {
+    ULONG len = trim->DataSetRangesOffset + trim->DataSetRangesLength;
+    NTSTATUS Status;
+
+    if (!ExAcquireRundownProtection(&vol->rundown))
+        return dead_status(vol, Irp);
+
+    if (vol->state == WINLUKS_STATE_DEAD) {
+        ExReleaseRundownProtection(&vol->rundown);
+        return dead_status(vol, Irp);
+    }
+
+    Status = wl_lower_ioctl(vol, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, trim, len, NULL, 0, NULL);
+
+    if (NT_SUCCESS(Status))
+        InterlockedIncrement(&vol->trims);
+    else
+        LOG("volume %lu: TRIM of %lu bytes of ranges failed on the underlying device: %08lx\n", vol->number,
+            trim->DataSetRangesLength, Status);
+
+    // TRIM is advisory: the next read or write has the medium verified
+    if (Status == STATUS_VERIFY_REQUIRED)
+        Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : STATUS_IO_DEVICE_ERROR;
+
+    ExReleaseRundownProtection(&vol->rundown);
+
+    return Status;
 }
 
 // TRIM: translated to the lower device if discards are allowed, otherwise a successful
@@ -1321,11 +1378,12 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     DEVICE_MANAGE_DATA_SET_ATTRIBUTES* dsm = Irp->AssociatedIrp.SystemBuffer;
     ULONG inlen = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
+    DEVICE_DATA_SET_RANGE whole = { .StartingOffset = 0, .LengthInBytes = vol->length };
     DEVICE_DATA_SET_RANGE* ranges;
-    DEVICE_MANAGE_DATA_SET_ATTRIBUTES* out = NULL;
+    DEVICE_MANAGE_DATA_SET_ATTRIBUTES* out;
     DEVICE_DATA_SET_RANGE* oranges;
-    ULONG n, i, m = 0, ooff, olen;
-    NTSTATUS Status;
+    ULONG n, m = 0, ooff, olen;
+    NTSTATUS Status = STATUS_SUCCESS;
 
     if (inlen < sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES))
         return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
@@ -1345,20 +1403,20 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     if (!vol->discards || !vol->lower_trim)
         return wl_complete(Irp, STATUS_SUCCESS, 0);
 
-    if (dsm->Flags & DEVICE_DSM_FLAG_ENTIRE_DATA_SET_RANGE)
+    if (dsm->Flags & DEVICE_DSM_FLAG_ENTIRE_DATA_SET_RANGE) {
+        ranges = &whole;
         n = 1;
-    else {
+    } else {
         if (dsm->DataSetRangesOffset < sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES) || dsm->DataSetRangesOffset > inlen ||
             dsm->DataSetRangesLength > inlen - dsm->DataSetRangesOffset ||
             dsm->DataSetRangesLength % sizeof(DEVICE_DATA_SET_RANGE) || dsm->DataSetRangesOffset % 8)
             return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
 
+        ranges = (DEVICE_DATA_SET_RANGE*)((uint8_t*)dsm + dsm->DataSetRangesOffset);
         n = dsm->DataSetRangesLength / sizeof(DEVICE_DATA_SET_RANGE);
         if (n == 0)
             return wl_complete(Irp, STATUS_SUCCESS, 0);
     }
-
-    ranges = (DEVICE_DATA_SET_RANGE*)((uint8_t*)dsm + dsm->DataSetRangesOffset);
 
     ooff = (sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES) + 7) & ~7;
     olen = ooff + n * sizeof(DEVICE_DATA_SET_RANGE);
@@ -1370,226 +1428,206 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     RtlZeroMemory(out, olen);
     oranges = (DEVICE_DATA_SET_RANGE*)((uint8_t*)out + ooff);
 
-    for (i = 0; i < n; i++) {
-        uint64_t start, len, end;
+    for (ULONG i = 0; i < n; i++)
+        if (translate_range(vol, &ranges[i], &oranges[m]))
+            m++;
 
-        if (dsm->Flags & DEVICE_DSM_FLAG_ENTIRE_DATA_SET_RANGE) {
-            start = 0;
-            len = vol->length;
-        } else {
-            if (ranges[i].StartingOffset < 0)
-                continue;
-            start = (uint64_t)ranges[i].StartingOffset;
-            len = ranges[i].LengthInBytes;
-        }
+    if (m > 0) {
+        out->Size = sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES);
+        out->Action = DeviceDsmAction_Trim;
+        // to the disk below, trimmed payload ranges are free space: nobody may read them back
+        out->Flags = DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED;
+        out->DataSetRangesOffset = ooff;
+        out->DataSetRangesLength = m * sizeof(DEVICE_DATA_SET_RANGE);
 
-        if (start >= vol->length)
-            continue;
-        if (len > vol->length - start)
-            len = vol->length - start;
-
-        // only whole sectors, so a neighbouring sector's ciphertext is never touched
-        end = (start + len) & ~((uint64_t)vol->sector_size - 1);
-        start = (start + vol->sector_size - 1) & ~((uint64_t)vol->sector_size - 1);
-
-        if (end <= start)
-            continue;
-
-        oranges[m].StartingOffset = (LONGLONG)(start + vol->payload_offset);
-        oranges[m].LengthInBytes = end - start;
-        m++;
+        Status = trim_lower(vol, Irp, out);
     }
 
-    if (m == 0) {
-        ExFreePoolWithTag(out, WL_TAG);
-        return wl_complete(Irp, STATUS_SUCCESS, 0);
-    }
-
-    out->Size = sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES);
-    out->Action = DeviceDsmAction_Trim;
-    // to the disk below, trimmed payload ranges are free space: nobody may read them back
-    out->Flags = DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED;
-    out->DataSetRangesOffset = ooff;
-    out->DataSetRangesLength = m * sizeof(DEVICE_DATA_SET_RANGE);
-
-    if (!ExAcquireRundownProtection(&vol->rundown)) {
-        ExFreePoolWithTag(out, WL_TAG);
-        return wl_complete(Irp, dead_status(vol, Irp), 0);
-    }
-
-    if (vol->state == WINLUKS_STATE_DEAD) {
-        ExReleaseRundownProtection(&vol->rundown);
-        ExFreePoolWithTag(out, WL_TAG);
-        return wl_complete(Irp, dead_status(vol, Irp), 0);
-    }
-
-    Status = wl_lower_ioctl(vol, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, out, ooff + m * sizeof(DEVICE_DATA_SET_RANGE), NULL, 0, NULL);
-
-    if (NT_SUCCESS(Status))
-        InterlockedIncrement(&vol->trims);
-    else
-        LOG("volume %lu: TRIM of %lu ranges failed on the underlying device: %08lx\n", vol->number, m, Status);
-
-    // TRIM is advisory: the next read or write has the medium verified
-    if (Status == STATUS_VERIFY_REQUIRED)
-        Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : STATUS_IO_DEVICE_ERROR;
-
-    ExReleaseRundownProtection(&vol->rundown);
     ExFreePoolWithTag(out, WL_TAG);
 
     return wl_complete(Irp, Status, 0);
 }
 
-static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
-    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    ULONG code = IrpSp->Parameters.DeviceIoControl.IoControlCode;
-    ULONG outlen = IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
-    ULONG inlen = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
-    void* buf = Irp->AssociatedIrp.SystemBuffer;
-    NTSTATUS Status;
+// For the mount manager: a structure of size fixed whose variable part, len bytes, begins at offset. Its length is the
+// first field (a USHORT) of all of them.
+static NTSTATUS answer_mountdev(PIRP Irp, const void* data, USHORT len, ULONG fixed, ULONG offset) {
+    ULONG room = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
+    uint8_t* out = Irp->AssociatedIrp.SystemBuffer;
 
-    // the mount manager identifies us by name and unique ID, also while we're being deleted
-    if (vol->state == WINLUKS_STATE_DEAD && code != IOCTL_MOUNTDEV_QUERY_DEVICE_NAME && code != IOCTL_MOUNTDEV_QUERY_UNIQUE_ID &&
-        code != IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME && code != IOCTL_MOUNTDEV_QUERY_STABLE_GUID &&
-        code != IOCTL_MOUNTDEV_LINK_CREATED && code != IOCTL_MOUNTDEV_LINK_DELETED && code != WL_IOCTL_MOUNTDEV_LINK_CREATED_RW &&
-        code != WL_IOCTL_MOUNTDEV_LINK_DELETED_RW) {
-        log_dead(vol, "ioctl", code);
-        return wl_complete(Irp, dead_status(vol, Irp), 0);
-    }
+    if (room < fixed)
+        return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
 
+    *(USHORT*)out = len;
+
+    if (room < offset + len)
+        return wl_complete(Irp, STATUS_BUFFER_OVERFLOW, fixed);
+
+    RtlCopyMemory(out + offset, data, len);
+
+    return wl_complete(Irp, STATUS_SUCCESS, offset + len);
+}
+
+// What the mount manager asks. It identifies us by name and unique ID, also while we're being deleted. False: it's
+// none of that.
+static bool mountdev_ioctl(wl_volume* vol, PIRP Irp, ULONG code, NTSTATUS* Status) {
     switch (code) {
-        // ---- mount manager ----
-        case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: {
-            MOUNTDEV_NAME* name = buf;
-            ULONG needed = FIELD_OFFSET(MOUNTDEV_NAME, Name) + vol->devname.Length;
+        case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME:
+            *Status = answer_mountdev(Irp, vol->devname.Buffer, vol->devname.Length, sizeof(MOUNTDEV_NAME),
+                                      FIELD_OFFSET(MOUNTDEV_NAME, Name));
+            return true;
 
-            if (outlen < sizeof(MOUNTDEV_NAME))
-                return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-
-            name->NameLength = vol->devname.Length;
-
-            if (outlen < needed)
-                return wl_complete(Irp, STATUS_BUFFER_OVERFLOW, sizeof(MOUNTDEV_NAME));
-
-            RtlCopyMemory(name->Name, vol->devname.Buffer, vol->devname.Length);
-            return wl_complete(Irp, STATUS_SUCCESS, needed);
-        }
-
-        case IOCTL_MOUNTDEV_QUERY_UNIQUE_ID: {
-            MOUNTDEV_UNIQUE_ID* id = buf;
-            ULONG needed = FIELD_OFFSET(MOUNTDEV_UNIQUE_ID, UniqueId) + sizeof(vol->unique_id);
-
-            if (outlen < sizeof(MOUNTDEV_UNIQUE_ID))
-                return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-
-            id->UniqueIdLength = sizeof(vol->unique_id);
-
-            if (outlen < needed)
-                return wl_complete(Irp, STATUS_BUFFER_OVERFLOW, sizeof(MOUNTDEV_UNIQUE_ID));
-
-            RtlCopyMemory(id->UniqueId, vol->unique_id, sizeof(vol->unique_id));
-            return wl_complete(Irp, STATUS_SUCCESS, needed);
-        }
+        case IOCTL_MOUNTDEV_QUERY_UNIQUE_ID:
+            *Status = answer_mountdev(Irp, vol->unique_id, sizeof(vol->unique_id), sizeof(MOUNTDEV_UNIQUE_ID),
+                                      FIELD_OFFSET(MOUNTDEV_UNIQUE_ID, UniqueId));
+            return true;
 
         case IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME:
         case IOCTL_MOUNTDEV_QUERY_STABLE_GUID:
-            return wl_complete(Irp, STATUS_NOT_FOUND, 0);
+            *Status = wl_complete(Irp, STATUS_NOT_FOUND, 0);
+            return true;
 
         case IOCTL_MOUNTDEV_LINK_CREATED:
         case IOCTL_MOUNTDEV_LINK_DELETED:
         case WL_IOCTL_MOUNTDEV_LINK_CREATED_RW:
         case WL_IOCTL_MOUNTDEV_LINK_DELETED_RW:
-            return wl_complete(Irp, STATUS_SUCCESS, 0);
+            *Status = wl_complete(Irp, STATUS_SUCCESS, 0);
+            return true;
+    }
 
+    return false;
+}
+
+static NTSTATUS ioctl_geometry_ex(wl_volume* vol, PIRP Irp) {
+    DISK_GEOMETRY_EX g;
+
+    RtlZeroMemory(&g, sizeof(g));
+    fill_geometry(vol, &g.Geometry);
+    g.DiskSize.QuadPart = (LONGLONG)vol->length;
+
+    return answer(Irp, &g, FIELD_OFFSET(DISK_GEOMETRY_EX, Data));
+}
+
+static NTSTATUS ioctl_partition_info(wl_volume* vol, PIRP Irp) {
+    PARTITION_INFORMATION p;
+
+    RtlZeroMemory(&p, sizeof(p));
+    p.PartitionLength.QuadPart = (LONGLONG)vol->length;
+    p.PartitionType = PARTITION_IFS;
+    p.RecognizedPartition = true;
+
+    return answer(Irp, &p, sizeof(p));
+}
+
+static NTSTATUS ioctl_partition_info_ex(wl_volume* vol, PIRP Irp) {
+    PARTITION_INFORMATION_EX p;
+
+    RtlZeroMemory(&p, sizeof(p));
+    p.PartitionStyle = PARTITION_STYLE_MBR;
+    p.PartitionLength.QuadPart = (LONGLONG)vol->length;
+    p.Mbr.PartitionType = PARTITION_IFS;
+    p.Mbr.RecognizedPartition = true;
+
+    return answer(Irp, &p, sizeof(p));
+}
+
+static NTSTATUS ioctl_verify(wl_volume* vol, PIRP Irp) {
+    const VERIFY_INFORMATION* v = Irp->AssociatedIrp.SystemBuffer;
+
+    if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.InputBufferLength < sizeof(*v))
+        return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
+
+    if (v->StartingOffset.QuadPart < 0 || (uint64_t)v->StartingOffset.QuadPart > vol->length ||
+        v->Length > vol->length - (uint64_t)v->StartingOffset.QuadPart)
+        return wl_complete(Irp, STATUS_NONEXISTENT_SECTOR, 0);
+
+    return wl_complete(Irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS ioctl_check_verify(PIRP Irp) {
+    ULONG changes = 0;
+
+    // who has no room for the number of media changes doesn't ask for it
+    if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength < sizeof(changes))
+        return wl_complete(Irp, STATUS_SUCCESS, 0);
+
+    return answer(Irp, &changes, sizeof(changes));
+}
+
+static NTSTATUS ioctl_hotplug_info(wl_volume* vol, PIRP Irp) {
+    STORAGE_HOTPLUG_INFO h;
+
+    RtlZeroMemory(&h, sizeof(h));
+    h.Size = sizeof(h);
+    // a hot-pluggable device never gets a paging file; fixed disks keep write caching enabled
+    h.MediaRemovable = vol->removable;
+    h.DeviceHotplug = true;
+    h.WriteCacheEnableOverride = !vol->removable;
+
+    return answer(Irp, &h, sizeof(h));
+}
+
+static NTSTATUS ioctl_read_capacity(wl_volume* vol, PIRP Irp) {
+    STORAGE_READ_CAPACITY c;
+
+    RtlZeroMemory(&c, sizeof(c));
+    c.Version = sizeof(c);
+    c.Size = sizeof(c);
+    c.BlockLength = vol->sector_size;
+    c.NumberOfBlocks.QuadPart = (LONGLONG)(vol->length / vol->sector_size);
+    c.DiskLength.QuadPart = (LONGLONG)vol->length;
+
+    return answer(Irp, &c, sizeof(c));
+}
+
+static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
+    ULONG code = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.IoControlCode;
+    GET_LENGTH_INFORMATION length = { .Length.QuadPart = (LONGLONG)vol->length };
+    VOLUME_GET_GPT_ATTRIBUTES_INFORMATION gpt = { 0 };
+    BOOLEAN dynamic = false;
+    DISK_GEOMETRY geometry;
+    NTSTATUS Status;
+
+    if (mountdev_ioctl(vol, Irp, code, &Status))
+        return Status;
+
+    if (vol->state == WINLUKS_STATE_DEAD) {
+        log_dead(vol, "ioctl", code);
+        return wl_complete(Irp, dead_status(vol, Irp), 0);
+    }
+
+    switch (code) {
         // ---- disk ----
         case IOCTL_DISK_GET_DRIVE_GEOMETRY:
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(DISK_GEOMETRY))))
-                return wl_complete(Irp, Status, 0);
-            fill_geometry(vol, buf);
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(DISK_GEOMETRY));
-
-        case IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: {
-            DISK_GEOMETRY_EX* g = buf;
-            ULONG needed = FIELD_OFFSET(DISK_GEOMETRY_EX, Data);
-
-            if (!NT_SUCCESS(Status = out_check(IrpSp, needed)))
-                return wl_complete(Irp, Status, 0);
-
-            RtlZeroMemory(g, needed);
-            fill_geometry(vol, &g->Geometry);
-            g->DiskSize.QuadPart = (LONGLONG)vol->length;
-            return wl_complete(Irp, STATUS_SUCCESS, needed);
-        }
-
         case IOCTL_DISK_GET_MEDIA_TYPES:
         case IOCTL_STORAGE_GET_MEDIA_TYPES:
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(DISK_GEOMETRY))))
-                return wl_complete(Irp, Status, 0);
-            fill_geometry(vol, buf);
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(DISK_GEOMETRY));
+            fill_geometry(vol, &geometry);
+            return answer(Irp, &geometry, sizeof(geometry));
+
+        case IOCTL_DISK_GET_DRIVE_GEOMETRY_EX:
+            return ioctl_geometry_ex(vol, Irp);
 
         case IOCTL_DISK_GET_LENGTH_INFO:
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(GET_LENGTH_INFORMATION))))
-                return wl_complete(Irp, Status, 0);
-            ((GET_LENGTH_INFORMATION*)buf)->Length.QuadPart = (LONGLONG)vol->length;
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(GET_LENGTH_INFORMATION));
+            return answer(Irp, &length, sizeof(length));
 
-        case IOCTL_DISK_GET_PARTITION_INFO: {
-            PARTITION_INFORMATION* p = buf;
+        case IOCTL_DISK_GET_PARTITION_INFO:
+            return ioctl_partition_info(vol, Irp);
 
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(PARTITION_INFORMATION))))
-                return wl_complete(Irp, Status, 0);
+        case IOCTL_DISK_GET_PARTITION_INFO_EX:
+            return ioctl_partition_info_ex(vol, Irp);
 
-            RtlZeroMemory(p, sizeof(PARTITION_INFORMATION));
-            p->PartitionLength.QuadPart = (LONGLONG)vol->length;
-            p->PartitionType = PARTITION_IFS;
-            p->RecognizedPartition = true;
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(PARTITION_INFORMATION));
-        }
+        case IOCTL_DISK_VERIFY:
+            return ioctl_verify(vol, Irp);
 
-        case IOCTL_DISK_GET_PARTITION_INFO_EX: {
-            PARTITION_INFORMATION_EX* p = buf;
-
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(PARTITION_INFORMATION_EX))))
-                return wl_complete(Irp, Status, 0);
-
-            RtlZeroMemory(p, sizeof(PARTITION_INFORMATION_EX));
-            p->PartitionStyle = PARTITION_STYLE_MBR;
-            p->PartitionLength.QuadPart = (LONGLONG)vol->length;
-            p->Mbr.PartitionType = PARTITION_IFS;
-            p->Mbr.RecognizedPartition = true;
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(PARTITION_INFORMATION_EX));
-        }
-
+        // (format.com sets the type after formatting; there is no partition table)
         case IOCTL_DISK_SET_PARTITION_INFO:
         case IOCTL_DISK_SET_PARTITION_INFO_EX:
-            // format.com sets the type after formatting; there is no partition table
-            return wl_complete(Irp, vol->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS, 0);
-
-        case IOCTL_DISK_VERIFY: {
-            VERIFY_INFORMATION* v = buf;
-
-            if (inlen < sizeof(VERIFY_INFORMATION))
-                return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
-
-            if (v->StartingOffset.QuadPart < 0 || (uint64_t)v->StartingOffset.QuadPart > vol->length ||
-                v->Length > vol->length - (uint64_t)v->StartingOffset.QuadPart)
-                return wl_complete(Irp, STATUS_NONEXISTENT_SECTOR, 0);
-
-            return wl_complete(Irp, STATUS_SUCCESS, 0);
-        }
-
         case IOCTL_DISK_IS_WRITABLE:
             return wl_complete(Irp, vol->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS, 0);
 
         case IOCTL_DISK_CHECK_VERIFY:
         case IOCTL_STORAGE_CHECK_VERIFY:
         case IOCTL_STORAGE_CHECK_VERIFY2:
-            if (outlen >= sizeof(ULONG)) {
-                *(ULONG*)buf = 0;
-                return wl_complete(Irp, STATUS_SUCCESS, sizeof(ULONG));
-            }
-            return wl_complete(Irp, STATUS_SUCCESS, 0);
+            return ioctl_check_verify(Irp);
 
         case IOCTL_DISK_MEDIA_REMOVAL:
         case IOCTL_STORAGE_MEDIA_REMOVAL:
@@ -1597,20 +1635,8 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
             return wl_complete(Irp, STATUS_SUCCESS, 0);
 
         // ---- storage ----
-        case IOCTL_STORAGE_GET_HOTPLUG_INFO: {
-            STORAGE_HOTPLUG_INFO* h = buf;
-
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(STORAGE_HOTPLUG_INFO))))
-                return wl_complete(Irp, Status, 0);
-
-            RtlZeroMemory(h, sizeof(STORAGE_HOTPLUG_INFO));
-            h->Size = sizeof(STORAGE_HOTPLUG_INFO);
-            // a hot-pluggable device never gets a paging file; fixed disks keep write caching enabled
-            h->MediaRemovable = vol->removable;
-            h->DeviceHotplug = true;
-            h->WriteCacheEnableOverride = !vol->removable;
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(STORAGE_HOTPLUG_INFO));
-        }
+        case IOCTL_STORAGE_GET_HOTPLUG_INFO:
+            return ioctl_hotplug_info(vol, Irp);
 
         case IOCTL_STORAGE_QUERY_PROPERTY:
             return ioctl_query_property(vol, Irp);
@@ -1618,20 +1644,8 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
         case IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES:
             return ioctl_trim(vol, Irp);
 
-        case IOCTL_STORAGE_READ_CAPACITY: {
-            STORAGE_READ_CAPACITY* c = buf;
-
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(STORAGE_READ_CAPACITY))))
-                return wl_complete(Irp, Status, 0);
-
-            RtlZeroMemory(c, sizeof(STORAGE_READ_CAPACITY));
-            c->Version = sizeof(STORAGE_READ_CAPACITY);
-            c->Size = sizeof(STORAGE_READ_CAPACITY);
-            c->BlockLength = vol->sector_size;
-            c->NumberOfBlocks.QuadPart = (LONGLONG)(vol->length / vol->sector_size);
-            c->DiskLength.QuadPart = (LONGLONG)vol->length;
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(STORAGE_READ_CAPACITY));
-        }
+        case IOCTL_STORAGE_READ_CAPACITY:
+            return ioctl_read_capacity(vol, Irp);
 
         // ---- volume ----
         case IOCTL_VOLUME_ONLINE:
@@ -1644,16 +1658,10 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
             return wl_complete(Irp, STATUS_UNSUCCESSFUL, 0);   // "not offline"
 
         case IOCTL_VOLUME_GET_GPT_ATTRIBUTES:
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(VOLUME_GET_GPT_ATTRIBUTES_INFORMATION))))
-                return wl_complete(Irp, Status, 0);
-            ((VOLUME_GET_GPT_ATTRIBUTES_INFORMATION*)buf)->GptAttributes = 0;
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(VOLUME_GET_GPT_ATTRIBUTES_INFORMATION));
+            return answer(Irp, &gpt, sizeof(gpt));
 
         case IOCTL_VOLUME_IS_DYNAMIC:
-            if (!NT_SUCCESS(Status = out_check(IrpSp, sizeof(BOOLEAN))))
-                return wl_complete(Irp, Status, 0);
-            *(BOOLEAN*)buf = false;
-            return wl_complete(Irp, STATUS_SUCCESS, sizeof(BOOLEAN));
+            return answer(Irp, &dynamic, sizeof(dynamic));
 
         // Explicitly refused: these would let callers find or address the ciphertext
         // device behind us (and write around the encryption).
