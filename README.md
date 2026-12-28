@@ -10,6 +10,8 @@
 >
 > Everything is provided as is with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
+>
+> **Work in progress!**
 
 WinLUKS is the Windows counterpart of `cryptsetup open`. It opens Linux LUKS1 and LUKS2 containers
 as ordinary Windows volumes with NTFS, exFAT, FAT or any other file system Windows has a driver for.
