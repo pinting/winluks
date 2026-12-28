@@ -109,7 +109,7 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * If a removable disk reports that its medium may have changed, the volume only stays open if its LUKS
   header is still there. With a detached header it is always closed. A USB stick that didn't answer
   for a while can cause this.
-* If a disk with NTFS or exFAT is pulled out during writes, Windows may not let go of the old volume.
+* If a disk with NTFS or exFAT is pulled out while it's in use, Windows may not let go of the old volume.
   With NTFS this can also happen if many files and folders were deleted right before the container
   is closed. It is closed and its key is wiped, but the driver can't be updated before the next
   restart. This hasn't been seen with ext4.
