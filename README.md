@@ -118,6 +118,8 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * While a container is open, each `diskpart` command takes 10 to 25 seconds longer. Windows'
   disk service waits because the volume isn't a plug and play device. `Mount-DiskImage` isn't
   affected.
+* PowerShell's storage commands such as `Get-Volume` and `Write-VolumeCache` don't find the volumes for
+  the same reason. A program that flushes a file or the volume itself still reaches the disk.
 * `winluks.sys` can't be replaced while containers are open. The installer then puts the new one in
   place for the next restart and says so.
 * The driver is test-signed. Windows must run with test signing on (`install.bat` turns it on).
