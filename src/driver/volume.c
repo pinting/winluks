@@ -526,22 +526,13 @@ static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
  * A device that PnP removes is known not to come back; ours isn't one of PnP's. This also
  * finds volumes the file system has dismounted and only keeps for open files: after "fsutil
  * volume dismount" exFAT often keeps the old one, until its device is removed. */
-static void invalidate_fs(wl_volume* vol) {
+static void invalidate_fs(wl_volume* vol, HANDLE volume) {
     static const WCHAR* const names[] = { L"\\ExFat", L"\\Fat" };
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     UNICODE_STRING us;
-    HANDLE volume, fs;
     NTSTATUS Status;
-
-    // for its attributes only: a direct open, which doesn't reach (or mount) a file system
-    InitializeObjectAttributes(&oa, &vol->devname, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwCreateFile(&volume, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, NULL, 0,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    if (!NT_SUCCESS(Status)) {
-        LOG("volume %lu: opening to invalidate failed: %08lx\n", vol->number, Status);
-        return;
-    }
+    HANDLE fs;
 
     for (unsigned int i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         RtlInitUnicodeString(&us, names[i]);
@@ -556,8 +547,74 @@ static void invalidate_fs(wl_volume* vol) {
             LOG("volume %lu: FSCTL_INVALIDATE_VOLUMES (%S) returned %08lx\n", vol->number, names[i], Status);
         ZwClose(fs);
     }
+}
 
-    ZwClose(volume);
+// A handle for invalidate_fs, or NULL: for the attributes only, a direct open, which doesn't reach (or mount) a file system.
+static HANDLE open_to_invalidate(wl_volume* vol) {
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status;
+    HANDLE h;
+
+    InitializeObjectAttributes(&oa, &vol->devname, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, NULL, 0,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(Status)) {
+        LOG("volume %lu: opening to invalidate failed: %08lx\n", vol->number, Status);
+        return NULL;
+    }
+
+    return h;
+}
+
+// Whether the file system mounted on the device is one that invalidate_fs is for.
+static bool is_fat_mounted(PDEVICE_OBJECT devobj) {
+    static const WCHAR* const names[] = { L"\\FileSystem\\exfat", L"\\FileSystem\\fastfat" };
+    PDRIVER_OBJECT driver = NULL;
+    UNICODE_STRING us;
+    bool found = false;
+    KIRQL irql;
+
+    IoAcquireVpbSpinLock(&irql);
+    if (devobj->Vpb && (devobj->Vpb->Flags & VPB_MOUNTED) && devobj->Vpb->DeviceObject) {
+        driver = devobj->Vpb->DeviceObject->DriverObject;
+        ObReferenceObject(driver);
+    }
+    IoReleaseVpbSpinLock(irql);
+
+    if (!driver)
+        return false;
+
+    for (unsigned int i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        RtlInitUnicodeString(&us, names[i]);
+        found = found || RtlEqualUnicodeString(&driver->DriverName, &us, TRUE);
+    }
+    ObDereferenceObject(driver);
+
+    return found;
+}
+
+/* After a removal exFAT still has the files that were read: it lets go of them within some
+ * seconds, but then doesn't look whether the volume can go too, before it mounts another one. So
+ * it is told again half a second after it has let go of some, until nobody but us has the device
+ * open. While a program has files open they don't go: 30 s at most. The volume is closed by then,
+ * and the disk may be back already: only the device waits for this. */
+static void invalidate_until_gone(wl_volume* vol, HANDLE volume) {
+    LONG told = vol->devobj->ReferenceCount;    // how many there were when it was told last
+
+    for (int tries = 0; tries < 60 && vol->devobj->ReferenceCount > 1; tries++) {
+        LONG before = vol->devobj->ReferenceCount;
+
+        sleep_ms(500);
+
+        if (vol->devobj->ReferenceCount == before && before < told) {
+            invalidate_fs(vol, volume);
+            told = before;
+        }
+    }
+
+    if (vol->devobj->ReferenceCount > 1)
+        LOG("volume %lu: the file system still has it: %ld reference(s)\n", vol->number, vol->devobj->ReferenceCount - 1);
 }
 
 /* The last thing before the device is deleted: nothing is mounted on it, unless the file
@@ -658,13 +715,15 @@ static void teardown_failed(wl_volume* vol) {
  * notification callback, which can't unregister itself. */
 NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_callback) {
     PDEVICE_OBJECT devobj = vol->devobj;
-    HANDLE dismount_handle = NULL;
+    HANDLE dismount_handle = NULL, volume;
     PVOID notify;
     NTSTATUS Status;
-    bool stuck = false, locked;
+    bool stuck = false, locked, fat;
 
     if (InterlockedCompareExchange(&vol->teardown_started, 1, 0) != 0)
         return STATUS_DEVICE_BUSY;
+
+    fat = is_fat_mounted(vol->devobj);
 
     // a failed close may be followed at once by another that succeeds: vol must outlive ours
     ObReferenceObject(devobj);
@@ -738,7 +797,14 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     ExWaitForRundownProtectionRelease(&vol->rundown);
 
-    invalidate_fs(vol);
+    volume = open_to_invalidate(vol);
+    if (volume)
+        invalidate_fs(vol, volume);
+
+    if (volume && !(fat && device_gone)) {
+        ZwClose(volume);
+        volume = NULL;
+    }
 
     locked = end_mounts(vol, &dismount_handle);
 
@@ -779,6 +845,11 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     free_volume_resources(vol);
 
     LOG("volume %lu: closed\n", vol->number);
+
+    if (volume) {
+        invalidate_until_gone(vol, volume);
+        ZwClose(volume);
+    }
 
     ObDereferenceObject(devobj);
 
