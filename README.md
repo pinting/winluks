@@ -110,8 +110,12 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
   header is still there. With a detached header it is always closed. A USB stick that didn't answer
   for a while can cause this.
 * If a disk with NTFS or exFAT is pulled out during writes, Windows may not let go of the old volume.
-  It is closed and its key is wiped, but the driver can't be updated before the next restart. This
-  hasn't been seen with ext4.
+  With NTFS this can also happen if many files and folders were deleted right before the container
+  is closed. It is closed and its key is wiped, but the driver can't be updated before the next
+  restart. This hasn't been seen with ext4.
+* While a container is open, each `diskpart` command takes 10 to 25 seconds longer. Windows'
+  disk service waits because the volume isn't a plug and play device. `Mount-DiskImage` isn't
+  affected.
 * `winluks.sys` can't be replaced while containers are open. The installer then puts the new one in
   place for the next restart and says so.
 * The driver is test-signed. Windows must run with test signing on (`install.bat` turns it on).
