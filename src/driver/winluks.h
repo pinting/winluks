@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* winluks.sys internals. */
+/* Internal declarations of winluks.sys. */
 
 #pragma once
 
@@ -27,13 +27,14 @@
 #define WL_TYPE_VOLUME          0x4f56574c  // "LWVO"
 
 #define WL_MAX_WORKERS          8
-#define WL_SLOTS                2           // write pipelining depth per worker
+#define WL_SLOTS                2           // number of writes that each worker can have in progress
 #define WL_CHUNK                (512 * 1024)
-#define WL_SPLIT_MIN            (128 * 1024) // a write from this size up is shared out between the workers
-#define WL_SPLIT_ALIGN          (64 * 1024)  // pieces start on this (a multiple of any sector size)
+#define WL_SPLIT_MIN            (128 * 1024) // writes of at least this size are split between the workers
+#define WL_SPLIT_ALIGN          (64 * 1024)  // alignment of the pieces, a multiple of any sector size
 #define WL_INLINE_READ_MAX      (64 * 1024)
-/* crypto on a borrowed stack (inline read decryption, fast writes) needs this much of it
- * left: the cipher and the burn of its leftovers after it (LUKS_BURN_STACK_BYTES) */
+/* Minimum amount of stack that has to be left for encrypting on a stack that isn't ours
+ * (decrypting reads in place and fast writes). This is for the cipher, and for overwriting what
+ * it leaves behind (LUKS_BURN_STACK_BYTES). */
 #define WL_BORROWED_STACK_MIN   (10 * 1024)
 #define WL_FAST_WRITE_CHUNK     (64 * 1024)
 #define WL_FAST_SLOTS           32
@@ -45,12 +46,13 @@
 
 #define UNUSED(x) (void)(x)
 
-// MinGW's ntddk.h spells this with an MSVC-only integer suffix
+// MinGW's ntddk.h defines this with an integer suffix that only MSVC supports
 #define WL_XSTATE_MASK_LEGACY   3ULL
-// what the AES-NI path needs saved: the AVX state too when it uses VAES for XTS
+// The state that has to be saved for AES-NI. This includes the AVX state if we use VAES for XTS.
 #define WL_XSTATE_MASK_CRYPT    (luks_crypto_have_wide() ? (WL_XSTATE_MASK_LEGACY | 4ULL) : WL_XSTATE_MASK_LEGACY)
 
-// what current Windows sends (MinGW's mountdev.h has the FILE_ANY_ACCESS variants)
+// This is what current versions of Windows send. MinGW's mountdev.h has the FILE_ANY_ACCESS
+// versions.
 #define WL_IOCTL_MOUNTDEV_LINK_CREATED_RW CTL_CODE(MOUNTDEVCONTROLTYPE, 4, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define WL_IOCTL_MOUNTDEV_LINK_DELETED_RW CTL_CODE(MOUNTDEVCONTROLTYPE, 5, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
@@ -61,12 +63,13 @@
 #define STATUS_TRIM_READ_ZERO_NOT_SUPPORTED ((NTSTATUS)0xC0000472L)
 #endif
 
-/* The kernel's object types. ntoskrnl exports variables holding them (IoFileObjectType, ...);
- * MinGW-w64's DDK headers declare those dllimport *and* as POBJECT_TYPE*, so *IoFileObjectType
- * reads one level too deep: the first field of the type object, its TypeList.Flink. That is
- * the type object itself only while the type's object list is empty, which it isn't when
- * Windows maintains the lists (Driver Verifier does): then ObReferenceObjectByHandle gets a
- * bogus type. These read the import slots, which hold the variables' addresses. */
+/* The kernel's object types. ntoskrnl exports variables such as IoFileObjectType which contain
+ * these. MinGW-w64's DDK headers declare them both as dllimport and as POBJECT_TYPE*. This is
+ * one level of indirection too many, so *IoFileObjectType returns the first field of the type
+ * object, TypeList.Flink. This only points back to the type object while its list of objects is
+ * empty. If Windows maintains these lists, as it does with Driver Verifier, the list isn't empty
+ * and ObReferenceObjectByHandle gets an invalid type. So read the import slots, which contain
+ * the addresses of the variables. */
 extern POBJECT_TYPE* __imp_IoFileObjectType;
 extern POBJECT_TYPE* __imp_IoDeviceObjectType;
 extern POBJECT_TYPE* __imp_PsThreadType;
@@ -88,16 +91,16 @@ typedef struct _wl_worker wl_worker;
 typedef struct _wl_split wl_split;
 
 typedef struct {
-    uint8_t* buf;               // WL_CHUNK bytes, non-paged
+    uint8_t* buf;               // WL_CHUNK bytes, nonpaged
     PMDL full_mdl;              // describes buf
     PMDL part_mdl;              // partial MDL for one chunk
-    PIRP irp;                   // preallocated lower IRP
+    PIRP irp;                   // IRP for the lower device, allocated in advance
     KEVENT done;
     IO_STATUS_BLOCK iosb;
     bool busy;
-    uint64_t offset;            // lower offset of the I/O in flight
+    uint64_t offset;            // offset on the lower device of the I/O in progress
     ULONG length;
-    wl_split* split;            // the I/O in flight carries part of this split write (io.c)
+    wl_split* split;            // if the I/O in progress is part of a split write, this is the write (io.c)
 } wl_slot;
 
 typedef struct _wl_volume wl_volume;
@@ -106,7 +109,7 @@ typedef struct _wl_fast_slot {
     LIST_ENTRY link;
     wl_volume* vol;
     PIRP orig_irp;
-    uint8_t* buf;               // WL_FAST_WRITE_CHUNK bytes, non-paged
+    uint8_t* buf;               // WL_FAST_WRITE_CHUNK bytes, nonpaged
     PMDL full_mdl;
     PMDL part_mdl;
     PIRP irp;
@@ -114,19 +117,19 @@ typedef struct _wl_fast_slot {
     ULONG length;
 } wl_fast_slot;
 
-// a large write shared out between the workers, a piece each (io.c)
+// A large write that has been split between the workers, with one piece for each (io.c).
 struct _wl_split {
     wl_volume* vol;
     PIRP irp;
-    uint8_t* src;               // the caller's buffer, mapped once
-    volatile LONG left;         // bytes not written yet: the lower write that ends it completes the IRP
-    volatile LONG status;       // the first failure
+    uint8_t* src;               // the caller's buffer, which is mapped only once
+    volatile LONG left;         // number of bytes not yet written, after the last of which the IRP is completed
+    volatile LONG status;       // the first error
 };
 
 typedef struct _wl_piece {
-    LIST_ENTRY link;            // in wl_volume.pieces
+    LIST_ENTRY link;            // entry in wl_volume.pieces
     wl_split* split;
-    ULONG pos, end;             // bytes of the IRP
+    ULONG pos, end;             // range in bytes within the IRP
 } wl_piece;
 
 struct _wl_worker {
@@ -137,27 +140,32 @@ struct _wl_worker {
 
 struct _wl_volume {
     ULONG type;                 // WL_TYPE_VOLUME
-    LIST_ENTRY list_entry;      // in wl_globals.volumes
+    LIST_ENTRY list_entry;      // entry in wl_globals.volumes
     PDEVICE_OBJECT devobj;
     ULONG number;
     volatile LONG state;        // WINLUKS_STATE_*
-    LONG dead_refusals;         // diagnostics: requests refused after teardown (the first ones are logged)
-    LONG trims;                 // TRIM requests passed down
-    volatile LONG no_target_relation;  // don't name the underlying PDO as our target device (PnP-driven teardown)
-    LONG direct_opens;          // diagnostics: handles opened on the volume device itself (not through a file system)
-    volatile LONG data_opens;   // those of them with read or write access: a program using the raw volume (they
-                                // keep a close without --force and a safe removal from going ahead)
-    PVOID work;                 // preallocated work item for teardown from a PnP callback (volume.c)
-    EX_RUNDOWN_REF rundown;     // held by every IRP in flight
+    // number of requests refused after teardown, for diagnostics (only the first ones are logged)
+    LONG dead_refusals;
+    LONG trims;                 // number of TRIM requests sent to the lower device
+    // don't return the lower PDO as our target device, set for a teardown caused by PnP
+    volatile LONG no_target_relation;
+    // number of handles to the volume device itself rather than to a filesystem, for diagnostics
+    LONG direct_opens;
+    // Number of these with read or write access, i.e. programs using the raw volume. They prevent a
+    // safe removal and a close without --force.
+    volatile LONG data_opens;
+    PVOID work;                 // work item for teardown from a PnP callback, allocated in advance (volume.c)
+    EX_RUNDOWN_REF rundown;     // held by every IRP in progress
     volatile LONG teardown_started;
-    volatile LONG device_gone;  // the underlying device was removed (also if a close was under way just then)
+    // the lower device has been removed, which can also happen while the volume is being closed
+    volatile LONG device_gone;
 
-    // underlying device
+    // the lower device
     UNICODE_STRING lower_path;
-    PFILE_OBJECT lower_fo;      // direct device open (no file system); referenced
-    PDEVICE_OBJECT lower_dev;   // top of the lower stack (IoGetRelatedDeviceObject)
-    PDEVICE_OBJECT lower_base;  // lower_fo->DeviceObject, for duplicate detection
-    HANDLE lock_handle;         // locked RAW volume handle (exclusivity), or NULL
+    PFILE_OBJECT lower_fo;      // direct open of the device without a filesystem, with a reference
+    PDEVICE_OBJECT lower_dev;   // top of the lower device stack (IoGetRelatedDeviceObject)
+    PDEVICE_OBJECT lower_base;  // lower_fo->DeviceObject, for finding duplicates
+    HANDLE lock_handle;         // handle to the locked RAW volume for exclusive access, or NULL
     PVOID pnp_notify;
     uint64_t lower_length;
     ULONG lower_sector_size;
@@ -166,10 +174,10 @@ struct _wl_volume {
     bool lower_no_seek_penalty_known, lower_no_seek_penalty;
 
     // geometry
-    uint64_t payload_offset;    // bytes
-    uint64_t length;            // bytes exposed
-    uint64_t iv_tweak;          // 512-byte units
-    ULONG sector_size;          // logical sector size we expose
+    uint64_t payload_offset;    // in bytes
+    uint64_t length;            // size of the volume in bytes
+    uint64_t iv_tweak;          // in units of 512 bytes
+    ULONG sector_size;          // logical sector size of the volume
     ULONG phys_sector_size;
     ULONG enc_sector_size;
 
@@ -178,41 +186,43 @@ struct _wl_volume {
     uint32_t luks_version;
     uint32_t cipher, mode, key_bits;
     bool iv32;
-    luks_crypto_ctx* crypto;    // non-paged
+    luks_crypto_ctx* crypto;    // nonpaged
     bool hw_aes;
 
     // flags
     bool readonly;
     bool discards;
     bool removable;
-    bool unpluggable;               // removable, or on a bus that is for plugging things in and out
+    bool unpluggable;               // removable, or connected by a bus which allows devices to be plugged in and out
     bool detached_header;
-    uint64_t header_offset;     // of the LUKS header it was opened with (the second one, say)
+    uint64_t header_offset;     // offset of the LUKS header that it was opened with, which can be the second one
 
     WCHAR devname_buf[WINLUKS_MAX_DEVNAME];
     UNICODE_STRING devname;
-    uint8_t unique_id[24];      // "WINLUKS:" + uuid
+    uint8_t unique_id[24];      // "WINLUKS:" followed by the UUID
 
     // workers
     KSPIN_LOCK queue_lock;
     LIST_ENTRY queue;
-    LIST_ENTRY quick;           // quick work (WORK_FAST_WRITE, WORK_FORWARD_READ): taken first
-    LIST_ENTRY pieces;          // pieces of split writes (wl_piece): taken next
-    LIST_ENTRY held;            // requests that wait for the medium to be verified (io.c)
-    bool verify_wanted;         // a worker is to verify it
-    bool verifying;             // one is at it
-    PDEVICE_OBJECT verify_dev;  // the device that wanted it, of a worker's request
-    ULONG verify_burst;         // verifications in a row (volume.c)
-    ULONG64 verify_time;        // when the last one began
+    LIST_ENTRY quick;           // quick work (WORK_FAST_WRITE and WORK_FORWARD_READ), which is done first
+    LIST_ENTRY pieces;          // pieces of split writes (wl_piece), which are done next
+    LIST_ENTRY held;            // requests waiting for the medium to be verified (io.c)
+    bool verify_wanted;         // a worker has to verify the medium
+    bool verifying;             // a worker is verifying it now
+    PDEVICE_OBJECT verify_dev;  // the device that asked for this, for a request sent by a worker
+    ULONG verify_burst;         // number of verifications in a row (volume.c)
+    ULONG64 verify_time;        // time when the last one started
     KSEMAPHORE queue_sem;
     volatile LONG quit;
-    ULONG turn;                 // dequeues so far (queue_lock): now and then the plain queue goes first
+    // number of items dequeued so far (queue_lock), so that the normal queue gets a turn
+    // occasionally
+    ULONG turn;
     ULONG num_workers;
     wl_worker workers[WL_MAX_WORKERS];
 
-    // inline async write fast-path slots (<= WL_FAST_WRITE_CHUNK)
+    // slots for asynchronous fast writes of up to WL_FAST_WRITE_CHUNK
     KSPIN_LOCK fast_lock;
-    volatile LONG inflight;     // reads and fast writes sent down and not back yet
+    volatile LONG inflight;     // number of reads and fast writes that the lower device hasn't completed yet
     LIST_ENTRY fast_free;
     ULONG num_fast_slots;
     wl_fast_slot fast_slots[WL_FAST_SLOTS];
@@ -231,20 +241,21 @@ typedef struct {
     ERESOURCE lock;             // protects volumes / num_volumes
     LIST_ENTRY volumes;
     ULONG num_volumes;
-    volatile LONG next_number;  // last volume number given out this boot (see boot_state in main.c)
-    HANDLE state_key;           // volatile registry key keeping next_number across driver loads
+    volatile LONG next_number;  // last volume number used since the system was started, see boot_state in main.c
+    HANDLE state_key;           // volatile registry key which keeps next_number when the driver is loaded again
     EX_RUNDOWN_REF ctl_rundown; // held by control IOCTLs in progress
     bool hw_aes;
-    LONG selftest;              // WL_SELFTEST_*; written under selftest_lock
+    LONG selftest;              // WL_SELFTEST_*, only changed with selftest_lock held
     FAST_MUTEX selftest_lock;
     volatile LONG shutting_down;
-    volatile LONG leaving_s0;    // between PO_CB_SYSTEM_STATE_LOCK FALSE and TRUE (power.c)
-    volatile LONG power_closes;  // volumes closed before a power transition since the driver loaded
+    volatile LONG leaving_s0;    // set between PO_CB_SYSTEM_STATE_LOCK being FALSE and TRUE (power.c)
+    volatile LONG power_closes;  // number of volumes closed because of a power transition since the driver was loaded
     UNICODE_STRING link_name;
     PDRIVER_UNLOAD unload;
 } wl_globals;
 
-// crypto self-test outcome: until it has run (it needs memory), opens retry it; a failure is final
+// Result of the self-test. If there wasn't enough memory to run it, the next open tries again. A
+// failure is final.
 #define WL_SELFTEST_NOT_RUN     0
 #define WL_SELFTEST_PASSED      1
 #define WL_SELFTEST_FAILED      2
@@ -282,11 +293,13 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp);
 void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t* in, uint8_t* out, ULONG len);
 void wl_crypt_iv(wl_volume* vol, bool encrypt, uint64_t iv, const uint8_t* in, uint8_t* out, ULONG len, bool hw);
 
-// Only for a few microseconds, with code and data that are in memory. Returns what wl_allow_interrupts needs.
+// Only use this for a few microseconds, and for code and data that can't be paged out. Returns the
+// value to pass to wl_allow_interrupts.
 static __inline bool wl_stop_interrupts(void) {
     uint64_t flags;
 
-    // (into a register: GCC's __readeflags pops them to a place on the stack, and reads them from 8 bytes beside it)
+    // Put the flags in a register, as GCC's __readeflags pops them to the stack and then reads from
+    // an address that's off by 8 bytes.
     __asm__ __volatile__("pushfq\n\tpopq %0\n\tcli" : "=r"(flags) :: "memory");
 
     return (flags & 0x200) != 0;

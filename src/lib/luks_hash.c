@@ -319,7 +319,7 @@ void luks_hash_final(luks_hash_ctx* ctx, uint8_t* out) {
     }
 
     memset(ctx->buf + ctx->buflen, 0, bl - ctx->buflen);
-    store_be64(ctx->buf + bl - 8, bits); // upper 64 bits of SHA-512's 128-bit length stay 0
+    store_be64(ctx->buf + bl - 8, bits); // the upper 64 bits of the length are always 0 (it has 128 bits for SHA-512)
     hash_block(ctx, ctx->buf);
 
     switch (ctx->id) {
@@ -356,7 +356,7 @@ void luks_hash(int id, const void* data, size_t len, uint8_t* out) {
 /* ---- HMAC / PBKDF2 ---- */
 
 typedef struct {
-    luks_hash_ctx inner, outer;     // states after absorbing K^ipad / K^opad
+    luks_hash_ctx inner, outer;     // states after hashing K^ipad and K^opad
 } hmac_key;
 
 static void hmac_setup(hmac_key* hk, int id, const uint8_t* key, size_t keylen) {

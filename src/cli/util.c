@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Shared formatting, JSON output, control-device, and header-loading helpers. */
+/* Helpers for formatting, JSON output, the control device and reading headers. */
 
 #include "cli.h"
 #include <stdio.h>
@@ -15,7 +15,7 @@ void cli_print_error(const char* what, DWORD err) {
     if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0, msg, 512, NULL))
         msg[0] = 0;
 
-    // strip the trailing newline FormatMessage adds
+    // remove the newline added by FormatMessage
     for (size_t l = wcslen(msg); l > 0 && (msg[l - 1] == L'\n' || msg[l - 1] == L'\r'); l--)
         msg[l - 1] = 0;
 
@@ -180,7 +180,7 @@ winluks_list_reply* cli_get_volumes(HANDLE ctl) {
 }
 
 
-// Reads and checks the header from the device (or a detached header file).
+// Reads and checks the header, either from the device or from a detached header file.
 int cli_load_header(const WCHAR* devarg, const WCHAR* header_file, WCHAR* nt_path, wl_reader* dev, wl_reader* hdr_rd,
                        luks_header* hdr) {
     char err[256];
@@ -215,7 +215,7 @@ int cli_load_header(const WCHAR* devarg, const WCHAR* header_file, WCHAR* nt_pat
     } else
         *hdr_rd = *dev;
 
-    // with a detached header, the size checks are against the data device
+    // for a detached header, the sizes get checked against the data device
     r = luks_read_header(wl_reader_read, hdr_rd, header_file ? 0 : dev->size, hdr, err, sizeof(err));
     if (r != LUKS_OK) {
         if (r == LUKS_ERR_FORMAT)

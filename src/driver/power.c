@@ -3,25 +3,23 @@
 
 /* WinLUKS: system power transitions.
  *
- * Nothing of an open volume may end up in the hibernation file: neither its volume key nor
- * a mounted file system whose state Windows would resume while the disk may have been
- * changed in between (Linux on a dual-boot machine). So:
+ * The hibernation file mustn't contain anything from an open volume. This includes the volume
+ * key, but also the state of a mounted filesystem, as the disk could have been changed before
+ * Windows resumes (Linux on a dual-boot machine). So:
+ * - We refuse to open volumes while Windows' fast startup is active, i.e. HiberbootEnabled is
+ *   set and hibernation is available. Shutting down would then hibernate the kernel with the
+ *   volume mounted.
+ * - If the system can write a hibernation file at all, we close every volume before it leaves
+ *   S0. This is forced, and flushes and dismounts the volume and wipes its key. As this isn't a
+ *   PnP driver, we don't get told whether the system is entering S3 or S4. We would have to do
+ *   this for both anyway. Hybrid sleep also writes the hibernation file when entering S3, and S3
+ *   can turn into S4 later ("hibernate after"). If hibernation is disabled nothing gets written
+ *   to disk, and volumes stay open during sleep, as on Linux.
  *
- * - Opens are refused while Windows' fast startup is in effect (HiberbootEnabled with
- *   hibernation available): "shut down" would then hibernate the kernel with the volume
- *   mounted.
- * - Before the system leaves S0, if it can write a hibernation file at all, every volume
- *   is closed (forcibly: flushed, dismounted, its key wiped). A non-PnP driver isn't told
- *   whether the target is S3 or S4, but that is the right rule anyway: hybrid sleep writes
- *   the hibernation file on the way into S3 too, and S3 can turn into S4 later
- *   ("hibernate after"). With hibernation off nothing reaches the disk, and the volumes stay
- *   open across sleep, as on Linux.
- *
- * \Callback\PowerState's PO_CB_SYSTEM_STATE_LOCK arrives at PASSIVE_LEVEL, before any device
- * is told about the transition and before the power manager takes the PnP lock, while the
- * disks are still running. The closing runs in a worker thread that the callback waits
- * for, with a time limit: the transition must not hang on us.
- */
+ * We get PO_CB_SYSTEM_STATE_LOCK from \Callback\PowerState. This is at PASSIVE_LEVEL, before any
+ * devices are told about the transition and before the power manager takes the PnP lock, with
+ * the disks still running. The closing is done by a worker thread. The callback waits for this,
+ * but only for a limited time, so that we can't block the transition. */
 
 #include "winluks.h"
 
@@ -31,11 +29,11 @@ static PCALLBACK_OBJECT cb_obj;
 static PVOID cb_reg;
 static PIO_WORKITEM close_work;
 static KEVENT close_done;
-static FAST_MUTEX close_lock;       // protects the two below and the state of close_done
+static FAST_MUTEX close_lock;       // protects the next two variables and the state of close_done
 static bool close_running;
-static bool close_again;            // another transition began while the closing ran
+static bool close_again;            // another transition started while we were closing volumes
 
-// SYSTEM_POWER_CAPABILITIES, which the kernel headers don't declare
+// SYSTEM_POWER_CAPABILITIES, which is missing from the kernel headers
 typedef struct {
     BOOLEAN PowerButtonPresent;
     BOOLEAN SleepButtonPresent;
@@ -75,7 +73,7 @@ typedef struct {
     SYSTEM_POWER_STATE DefaultLowLatencyWake;
 } wl_power_caps;
 
-// Whether Windows can write a hibernation file now. If we can't tell, assume it can.
+// Whether Windows can currently write a hibernation file. If we can't tell, assume that it can.
 bool wl_hibernation_possible(void) {
     wl_power_caps caps;
     NTSTATUS Status;
@@ -91,7 +89,8 @@ bool wl_hibernation_possible(void) {
     return caps.SystemS4 && caps.HiberFilePresent;
 }
 
-// Reads a REG_DWORD; false if it isn't there (or isn't a DWORD). No pool allocations.
+// Reads a REG_DWORD. Returns false if it doesn't exist or has a different type. This doesn't
+// allocate any memory.
 bool wl_read_dword(const WCHAR* key, const WCHAR* value, ULONG* out) {
     UNICODE_STRING us;
     OBJECT_ATTRIBUTES oa;
@@ -165,7 +164,7 @@ static void __stdcall power_callback(PVOID context, PVOID arg1, PVOID arg2) {
         return;
     }
 
-    // from here until we are back in S0, no new opens
+    // no new opens from here until we're back in S0
     InterlockedExchange(&wl.leaving_s0, 1);
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -173,7 +172,8 @@ static void __stdcall power_callback(PVOID context, PVOID arg1, PVOID arg2) {
         return;
     }
 
-    // under the list lock, after leaving_s0 is set: an open either is counted or sees the flag
+    // This uses the list's lock, and leaving_s0 is already set. So anybody opening a volume is
+    // either counted here or sees the flag.
     n = wl_count_volumes();
     if (n == 0)
         return;
@@ -185,7 +185,7 @@ static void __stdcall power_callback(PVOID context, PVOID arg1, PVOID arg2) {
 
     LOG("leaving S0, and Windows may write the hibernation file: closing %lu volume(s)\n", n);
 
-    // close_done is only set by a run that started after this point
+    // make sure that close_done only gets set by a run that starts after this
     ExAcquireFastMutex(&close_lock);
     KeClearEvent(&close_done);
     if (close_running)
@@ -254,7 +254,7 @@ void wl_power_uninit(void) {
         cb_obj = NULL;
     }
 
-    // a close started by the callback may still be finishing
+    // a close started by the callback might still be in progress
     timeout.QuadPart = -(LONGLONG)CLOSE_TIMEOUT_S * 10000000;
     KeWaitForSingleObject(&close_done, Executive, KernelMode, false, &timeout);
 

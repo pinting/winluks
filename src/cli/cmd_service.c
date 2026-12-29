@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Driver service commands: winluks install / uninstall. */
+/* The commands for the driver's service: winluks install and winluks uninstall. */
 
 #include "cli.h"
 #include <stdio.h>

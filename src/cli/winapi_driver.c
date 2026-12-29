@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Driver control device IOCTLs and Windows service management. */
+/* Requests to the driver's control device, and installing and starting its service. */
 
 #include "winapi.h"
 #include <stdio.h>
@@ -30,7 +30,7 @@ DWORD wl_enable_privilege(const WCHAR* name) {
         return err;
     }
 
-    // "succeeds" with ERROR_NOT_ALL_ASSIGNED if we don't hold the privilege
+    // if we don't have the privilege, this returns success but with ERROR_NOT_ALL_ASSIGNED
     AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), NULL, NULL);
     err = GetLastError();
     CloseHandle(token);
@@ -41,10 +41,10 @@ DWORD wl_enable_privilege(const WCHAR* name) {
 DWORD wl_open_control(HANDLE* h) {
     DWORD err, state, start_err = ERROR_SUCCESS;
 
-    // Demand start: if the control device doesn't exist, start the service. A previous
-    // stop may still be finishing (STOP_PENDING until the image is unloaded), during which
-    // StartService says "already running", or right after it reports STOPPED, "file not
-    // found"; wait that out rather than failing.
+    // If the control device doesn't exist, start the service. It might still be stopping, as it
+    // stays in STOP_PENDING until the driver has been unloaded. During that time StartService
+    // returns "already running", or "file not found" just after it has changed to STOPPED. So keep
+    // trying rather than returning an error.
     for (int attempt = 0; attempt < 30; attempt++) {
         *h = CreateFileW(WINLUKS_CONTROL_WIN32, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0,
                          NULL);
@@ -77,7 +77,7 @@ DWORD wl_open_control(HANDLE* h) {
     return start_err != ERROR_SUCCESS ? start_err : ERROR_SERVICE_REQUEST_TIMEOUT;
 }
 
-// The service's current state (SERVICE_RUNNING, ...), or 0 if it isn't installed.
+// Returns the current state of the service (SERVICE_RUNNING etc.), or 0 if it isn't installed.
 DWORD wl_service_state(void) {
     SC_HANDLE scm, svc;
     SERVICE_STATUS st;
@@ -133,7 +133,7 @@ DWORD wl_driver_list(HANDLE ctl, winluks_list_reply** out) {
 }
 
 DWORD wl_driver_open(HANDLE ctl, winluks_open_request* req, winluks_open_reply* reply) {
-    // METHOD_BUFFERED: one buffer for both, so the reply must not be smaller
+    // METHOD_BUFFERED uses the same buffer for both, so the reply can't be smaller than the request
     union {
         winluks_open_request req;
         winluks_open_reply reply;
@@ -242,10 +242,10 @@ DWORD wl_service_start(void) {
     return err;
 }
 
-/* Writes out modified pages and drops the standby list. Pages that the memory manager still
- * caches for files of a closed (dismounted) volume keep those files' objects, and with them
- * the volume's device object, alive; the driver can't unload until they're gone. Only done
- * when the driver is being stopped and the stop is pending. */
+/* Writes modified pages to disk and empties the standby list. After a volume has been closed,
+ * the memory manager can still have pages of its files in memory. These hold on to the file
+ * objects, which in turn hold on to the volume's device, and the driver can't be unloaded until
+ * they're gone. We only do this if we're stopping the driver and it's still in STOP_PENDING. */
 static void release_cached_pages(void) {
     typedef LONG (NTAPI *nt_set_system_information)(ULONG, PVOID, ULONG);
     nt_set_system_information fn;
@@ -282,9 +282,9 @@ static bool same_file_contents(const WCHAR* a, const WCHAR* b) {
     return same;
 }
 
-/* Stops a running WinLUKS so that its image can be replaced: true if it is stopped (or
- * wasn't running). It refuses while volumes are open, and a closed volume that something
- * still references keeps the image loaded (stop pending) until the next restart. */
+/* Stops the driver so that its file can be replaced. Returns true if it's stopped, or wasn't
+ * running. This fails if there are open volumes. If something still has a reference to a closed
+ * volume, the driver stays loaded until the next restart (STOP_PENDING). */
 static bool stop_running_driver(void) {
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc = NULL;
     SERVICE_STATUS ss;
@@ -315,11 +315,12 @@ static bool stop_running_driver(void) {
     return stopped;
 }
 
-/* Copies the driver into System32\drivers and registers the service. A different driver that
- * is still loaded is stopped first; if its image can't go (volumes open, or a closed volume
- * still referenced), it is renamed (a loaded image can be renamed, not overwritten) and
- * deleted at the next restart, and the new one is put in its place: then the result is
- * ERROR_SUCCESS_REBOOT_REQUIRED, the new driver loading at the next restart. */
+/* Copies the driver to System32\drivers and registers the service. If a different version of the
+ * driver is loaded, we try to stop it first. This might not be possible because there are open
+ * volumes, or because something still has a reference to a closed one. A loaded driver can't be
+ * overwritten but it can be renamed. So we rename it, mark it for deletion at the next restart,
+ * and put the new one in its place. In this case we return ERROR_SUCCESS_REBOOT_REQUIRED, as the
+ * new driver gets loaded at the next restart. */
 DWORD wl_service_install(const WCHAR* sys_path, bool allow_removable) {
     WCHAR dest[MAX_PATH], old[MAX_PATH + 64];
     SC_HANDLE scm, svc;
@@ -344,7 +345,7 @@ DWORD wl_service_install(const WCHAR* sys_path, bool allow_removable) {
             MoveFileExW(old, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
             if (!CopyFileW(sys_path, dest, FALSE)) {
                 err = GetLastError();
-                MoveFileExW(old, dest, 0);  /* put the old one back */
+                MoveFileExW(old, dest, 0);  /* restore the old one */
                 return err;
             }
             err = ERROR_SUCCESS;
@@ -378,7 +379,7 @@ DWORD wl_service_install(const WCHAR* sys_path, bool allow_removable) {
         CloseServiceHandle(svc);
     CloseServiceHandle(scm);
 
-    // every install decides anew; the driver reads it at each open
+    // This is set by every installation. The driver reads it whenever a volume is opened.
     if (err == ERROR_SUCCESS) {
         DWORD v = allow_removable;
 
@@ -411,7 +412,7 @@ DWORD wl_service_uninstall(void) {
         err = GetLastError();
 
         if (err != ERROR_SERVICE_NOT_ACTIVE) {
-            // the driver refuses to unload while volumes are open
+            // the driver refuses to unload while there are open volumes
             CloseServiceHandle(svc);
             CloseServiceHandle(scm);
             return err;
@@ -431,7 +432,7 @@ DWORD wl_service_uninstall(void) {
     if (!DeleteService(svc))
         err = GetLastError();
     else if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED)
-        err = ERROR_SUCCESS_REBOOT_REQUIRED;     // removed, but the image stays loaded for now
+        err = ERROR_SUCCESS_REBOOT_REQUIRED;     // it has been removed, but the driver is still loaded
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Mount Manager drive-letter plumbing, shell notifications, and power queries. */
+/* Drive letters and the mount manager, notifications for the shell, and checking for
+ * hibernation. */
 
 #include "winapi.h"
 #include <dbt.h>
@@ -231,7 +232,8 @@ WCHAR wl_device_letter(const WCHAR* devname, WCHAR* volname, size_t chars) {
         if (!letter && is_drive_link(links[i], &l))
             letter = l;
         else if (volname && !_wcsnicmp(links[i], L"\\??\\Volume{", 11)) {
-            // NT form to Win32 form, with the trailing backslash that volume GUID paths need
+            // convert the NT path to a Win32 one, adding the trailing backslash needed for volume
+            // GUID paths
             _snwprintf(volname, chars, L"\\\\?\\%ls\\", links[i] + 4);
             volname[chars - 1] = 0;
         }
@@ -252,7 +254,7 @@ WCHAR wl_first_free_letter(void) {
         if (used & (1u << (l - L'A')))
             continue;
 
-        // also skip letters that are defined but not (yet) visible as drives
+        // also skip letters that have been defined but don't show up as drives yet
         if (QueryDosDeviceW(root, target, 64))
             continue;
 
@@ -292,12 +294,12 @@ void wl_notify_remove_pending(WCHAR letter) {
     dbv.dbcv_devicetype = DBT_DEVTYP_VOLUME;
     dbv.dbcv_unitmask = 1u << (letter - L'A');
 
-    // lets Explorer and others close their handles before the dismount
+    // tell Explorer and other programs to close their handles before the volume is dismounted
     SendMessageTimeoutW(HWND_BROADCAST, WM_DEVICECHANGE, DBT_DEVICEREMOVEPENDING, (LPARAM)&dbv, SMTO_ABORTIFHUNG, 1000, &r);
 }
 
-/* Windows can hibernate (which fast startup needs as well). The driver refuses opens then;
- * this is the same rule, for a better message. */
+/* Whether Windows can hibernate, which is also needed for fast startup. In this case the driver
+ * refuses to open volumes. Checking this here as well allows for a better error message. */
 bool wl_hibernation_on(void) {
     SYSTEM_POWER_CAPABILITIES caps;
 
@@ -307,8 +309,9 @@ bool wl_hibernation_on(void) {
     return caps.SystemS4 && caps.HiberFilePresent;
 }
 
-/* The open disk (or partition) is a USB or removable one, and this installation doesn't open
- * containers on those. The driver's rule (volume.c), for a message before the passphrase. */
+/* Whether this disk or partition is on a USB or removable disk, and this installation doesn't
+ * allow containers on those. The driver also checks this (volume.c), but this way we can tell
+ * the user before asking for the passphrase. */
 bool wl_removable_refused(HANDLE h) {
     STORAGE_PROPERTY_QUERY q;
     STORAGE_HOTPLUG_INFO hp;

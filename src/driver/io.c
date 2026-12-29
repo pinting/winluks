@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Data path and volume IOCTLs.
+/* The data path and volume IOCTLs.
  *
- * Reads: the caller's IRP goes straight to the lower device (its MDL receives the
- * ciphertext), and a worker decrypts in place on completion.
- * Writes: a worker encrypts into its own preallocated bounce buffers and writes
- * them with preallocated IRPs; two chunks are in flight per worker. Nothing on
- * the I/O path allocates memory, so paging I/O makes progress under memory
- * pressure. */
+ * For reads we pass the caller's IRP on to the lower device, which puts the ciphertext in the
+ * caller's own buffer. Once it completes, a worker decrypts it in place.
+ *
+ * For writes, a worker encrypts the data into its own bounce buffers and writes those with its
+ * own IRPs, with two chunks in progress per worker. All of these are allocated in advance.
+ * Nothing on the I/O path allocates memory, so paging I/O still works if the system is low on
+ * memory. */
 
 #include "winluks.h"
 
@@ -16,7 +17,7 @@
 #define WORK_WRITE          ((PVOID)2)
 #define WORK_READ_FALLBACK  ((PVOID)3)
 #define WORK_FLUSH_FALLBACK ((PVOID)4)
-#define WORK_FAST_WRITE     ((PVOID)5)  // try_fast_write from a worker (do_write if it can't)
+#define WORK_FAST_WRITE     ((PVOID)5)  // try_fast_write from a worker, or do_write if that's not possible
 #define WORK_FORWARD_READ   ((PVOID)6)  // forward_read from a worker
 
 static bool try_fast_write(wl_volume* vol, PIRP Irp, uint64_t offset, ULONG length);
@@ -30,21 +31,24 @@ static void forward_read(wl_volume* vol, PIRP Irp);
  * Crypto
  * ------------------------------------------------------------------------ */
 
-/* Round keys live in XMM registers while AES-NI runs, and the kernel copies registers to memory behind our back when an
- * interrupt comes: XMM0-5 into a trap frame, the others if it switches threads on the way out. At DISPATCH_LEVEL only the
- * trap frame remains, and the callers burn their stack. That wasn't enough: once in about 80 closes L14 still found a piece
- * of the key where a trap frame has XMM0-5, at a place no burn had reached (F12 did after a hybrid shutdown). So no
- * interrupt comes while AES-NI has keys in registers, in pieces of 8 KiB (measured: 1 us for XTS, 6 us for CBC, which can't
- * be done in parallel). The registers are cleared before interrupts are allowed again.
+/* While AES-NI is running, the round keys are in XMM registers. When there's an interrupt, the
+ * kernel writes registers to memory: XMM0-5 to a trap frame, and the others if it switches
+ * threads. At DISPATCH_LEVEL there's only the trap frame, and callers overwrite their stack
+ * afterwards. But this wasn't enough. In about one out of 80 closes, L14 still found part of the
+ * key where a trap frame has XMM0-5, in a place that hadn't been overwritten. F12 found the same
+ * after a hybrid shutdown. So we disable interrupts while AES-NI has keys in registers, for up
+ * to 8 KiB at a time. This takes 1 us for XTS, and 6 us for CBC, which can't be done in
+ * parallel. The registers are cleared before interrupts are enabled again.
  *
- * The software cipher (processors without AES-NI) needs 150 to 400 us for as little as 4 KiB, much too long without
- * interrupts: it runs at DISPATCH_LEVEL, and an interrupt can leave parts of its registers in memory.
+ * For CPUs without AES-NI, the software cipher needs 150 to 400 us for just 4 KiB, which is much
+ * too long to disable interrupts for. So this runs at DISPATCH_LEVEL, and an interrupt can leave
+ * parts of its registers in memory.
  *
- * What the ciphers leave on the stack the callers burn: the workers when they exit, the others right after
- * (borrowed_crypt, the open). */
+ * Callers have to overwrite anything that the ciphers leave on the stack. Workers do this when
+ * they exit, and others immediately afterwards (borrowed_crypt and when opening a volume). */
 void wl_crypt_iv(wl_volume* vol, bool encrypt, uint64_t iv, const uint8_t* in, uint8_t* out, ULONG len, bool hw) {
     while (len) {
-        ULONG n = min(len, 8 * 1024); // (a multiple of any sector size)
+        ULONG n = min(len, 8 * 1024); // this is a multiple of any sector size
 
         if (hw) {
             bool on = wl_stop_interrupts();
@@ -70,7 +74,7 @@ void wl_crypt_iv(wl_volume* vol, bool encrypt, uint64_t iv, const uint8_t* in, u
     }
 }
 
-// payload_pos: byte offset within the payload. in and out may alias.
+// payload_pos is the offset in bytes within the payload. in and out can be the same.
 void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t* in, uint8_t* out, ULONG len) {
     bool hw = vol->hw_aes;
     XSTATE_SAVE xs;
@@ -84,11 +88,12 @@ void wl_crypt(wl_volume* vol, bool encrypt, uint64_t payload_pos, const uint8_t*
         KeRestoreExtendedProcessorState(&xs);
 }
 
-/* AES-NI on a stack the driver doesn't own (the requester's thread for fast writes, a
- * DPC's or any thread's for reads decrypted in their completion routine), extended state
- * saved by the caller. Such a thread lives on (the lazy writer, a system worker), so what
- * the cipher left on the stack is zeroed right away (the caller made sure
- * WL_BORROWED_STACK_MIN of stack is left). */
+/* Uses AES-NI on a stack that doesn't belong to the driver. For fast writes this is the thread
+ * sending the request, and for reads decrypted in their completion routine it's a DPC or an
+ * arbitrary thread. The caller has saved the extended state, and made sure that there are at
+ * least WL_BORROWED_STACK_MIN bytes of stack left. These threads can exist for a long time, such
+ * as the lazy writer and system workers, so overwrite what the cipher left on the stack straight
+ * away. */
 static void borrowed_crypt(wl_volume* vol, bool encrypt, uint64_t iv, const uint8_t* in, uint8_t* out, ULONG len) {
     wl_crypt_iv(vol, encrypt, iv, in, out, len, true);
     luks_burn_stack();
@@ -103,13 +108,13 @@ static void log_dead(wl_volume* vol, const char* what, ULONG code) {
         LOG("volume %lu: refused after teardown: %s %08lx\n", vol->number, what, code);
 }
 
-/* The status for a request to a torn-down volume. After the underlying device went away
- * the volume behaves like a drive whose medium was removed: DO_VERIFY_VOLUME is set and
- * requests fail with STATUS_VERIFY_REQUIRED, so the mounted file system verifies the
- * volume, fails to (its reads, sent with SL_OVERRIDE_VERIFY_VOLUME, get
- * STATUS_NO_SUCH_DEVICE) and marks it dismounted. Otherwise NTFS keeps the volume mounted
- * forever: its dismount aborts on the first failed log write, and as a non-PnP device we
- * can't send it the removal notifications a disk volume gets. */
+/* Returns the status for a request to a volume that has been closed. If the lower device is
+ * gone, the volume behaves like a drive whose medium has been removed. DO_VERIFY_VOLUME is set
+ * and requests fail with STATUS_VERIFY_REQUIRED, which makes the filesystem verify the volume.
+ * This fails, as its reads use SL_OVERRIDE_VERIFY_VOLUME and return STATUS_NO_SUCH_DEVICE, and
+ * the filesystem then marks the volume as dismounted. Otherwise NTFS would keep it mounted
+ * forever. It aborts a dismount on the first failed write to its log, and as we're not a PnP
+ * device, we can't send it the removal notifications that it would get for a disk volume. */
 static NTSTATUS dead_status(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
@@ -122,11 +127,11 @@ static NTSTATUS dead_status(wl_volume* vol, PIRP Irp) {
     return STATUS_NO_SUCH_DEVICE;
 }
 
-/* The status of a request the lower device has answered, for the file system's IRP.
- * STATUS_VERIFY_REQUIRED is about the lower device: passed on as it is, the file system would
- * verify that one, or ours in a state we know nothing of, and may never let go. Such a request
- * waits for a worker to verify the medium (hold_irp); one that gets here can't, or overrides
- * the check and is refused all the same: the medium is taken for lost. */
+/* Converts the status of a request returned by the lower device to one for the filesystem's IRP.
+ * STATUS_VERIFY_REQUIRED refers to the lower device. If we passed it on, the filesystem would
+ * verify either that one, or ours in an unknown state, and might never let go of it. Such a
+ * request waits for a worker to verify the medium, see hold_irp. If one gets here, either it
+ * can't wait or it was refused despite overriding the check, so we treat the medium as lost. */
 static NTSTATUS lower_status(wl_volume* vol, PIRP Irp, NTSTATUS Status) {
     if (Status != STATUS_VERIFY_REQUIRED)
         return Status;
@@ -135,11 +140,12 @@ static NTSTATUS lower_status(wl_volume* vol, PIRP Irp, NTSTATUS Status) {
     return dead_status(vol, Irp);
 }
 
-/* A request that the lower device answered with STATUS_VERIFY_REQUIRED (so it did nothing)
- * waits until a worker has verified the medium: then it's sent again, or fails like all the
- * others if the medium isn't there any more. Returns false if it can't: the volume is closed
- * already (dead_status says the same), or its medium can't be told from another.
- * At up to DISPATCH_LEVEL. The request keeps its rundown reference. */
+/* Called for a request that the lower device has refused with STATUS_VERIFY_REQUIRED, without
+ * doing anything. Holds it until a worker has verified the medium. After that it's sent again,
+ * or fails like all the others if the medium is gone. Returns false if this isn't possible,
+ * because the volume has been closed (in which case dead_status returns the same), or because we
+ * can't tell its medium from another one. Can be called at up to DISPATCH_LEVEL. The request
+ * keeps its rundown reference. */
 static bool hold_irp(wl_volume* vol, PIRP Irp) {
     bool held = false, wake = false;
     KIRQL irql;
@@ -166,9 +172,9 @@ static void queue_irp(wl_volume* vol, PIRP Irp, PVOID work) {
 
     Irp->Tail.Overlay.DriverContext[0] = work;
 
-    /* Sending a small request down takes microseconds: it doesn't wait behind requests that
-     * keep a worker busy for the whole of a large transfer (the file system may be waiting
-     * for it, holding up those large requests in turn) */
+    /* Sending on a small request takes a few microseconds. So don't make these wait behind
+     * requests that keep a worker busy with a large transfer, as the filesystem might be waiting
+     * for one of them before it can complete the large ones. */
     KeAcquireSpinLock(&vol->queue_lock, &irql);
     InsertTailList(work == WORK_FAST_WRITE || work == WORK_FORWARD_READ ? &vol->quick : &vol->queue,
                    &Irp->Tail.Overlay.ListEntry);
@@ -222,9 +228,9 @@ static NTSTATUS __stdcall slot_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
 
     s->iosb = Irp->IoStatus;
     if (sp) {
-        /* part of a split write: accounted here, so that the write that ends it completes
-         * the caller's IRP without waiting for a worker to wake up; the slot's next user
-         * finds it idle and successful */
+        /* This is part of a split write, so do the accounting here. The last part can then
+         * complete the caller's IRP without waiting for a worker to wake up. For the next user
+         * of the slot, it's idle and successful. */
         NTSTATUS Status = s->iosb.Status;
 
         if (NT_SUCCESS(Status) && s->iosb.Information != s->length) {
@@ -245,8 +251,8 @@ static NTSTATUS __stdcall slot_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-// Starts an I/O of `length` bytes of the slot's buffer at lower offset `offset`.
-// The completion always signals s->done.
+// Starts I/O of the first length bytes of the slot's buffer at the given offset of the lower
+// device. Completing it always signals s->done.
 static void slot_submit(wl_volume* vol, wl_slot* s, UCHAR major, uint64_t offset, ULONG length, UCHAR sl_flags) {
     PIRP Irp = s->irp;
     PIO_STACK_LOCATION IrpSp;
@@ -294,14 +300,15 @@ static void slot_submit(wl_volume* vol, wl_slot* s, UCHAR major, uint64_t offset
     IoSetCompletionRoutine(Irp, slot_done, s, true, true, true);
 
     if (dev->StackSize > Irp->StackCount) {
-        // the lower stack grew after we allocated our IRPs (very unusual)
+        // the lower device stack has grown since we allocated our IRPs, which is very unusual
         wl_split* sp = s->split;
 
         s->split = NULL;
         s->iosb.Status = STATUS_INVALID_DEVICE_STATE;
         s->iosb.Information = 0;
         if (sp) {
-            // slot_done won't run: account the bytes here, or the caller's IRP never completes
+            // slot_done won't be called, so do the accounting here. Otherwise the caller's IRP
+            // would never be completed.
             s->iosb.Status = STATUS_SUCCESS;
             s->iosb.Information = length;
             split_account(sp, STATUS_INVALID_DEVICE_STATE, length);
@@ -313,7 +320,7 @@ static void slot_submit(wl_volume* vol, wl_slot* s, UCHAR major, uint64_t offset
     IoCallDriver(dev, Irp);
 }
 
-// Waits for the slot's I/O; returns its status (short transfers are errors).
+// Waits for the slot's I/O and returns its status. Short transfers count as errors.
 static NTSTATUS slot_wait(wl_volume* vol, wl_slot* s, UCHAR major) {
     NTSTATUS Status;
 
@@ -330,7 +337,8 @@ static NTSTATUS slot_wait(wl_volume* vol, wl_slot* s, UCHAR major) {
         Status = STATUS_UNEXPECTED_IO_ERROR;
     }
 
-    if (Status == STATUS_VERIFY_REQUIRED)   // the request was this thread's: the device left its name there
+    // this thread sent the request, so that's where the lower device has stored a pointer to itself
+    if (Status == STATUS_VERIFY_REQUIRED)
         InterlockedExchangePointer((PVOID*)&vol->verify_dev, IoGetDeviceToVerify(PsGetCurrentThread()));
     else if (!NT_SUCCESS(Status) && Status != STATUS_NO_SUCH_DEVICE && Status != STATUS_DEVICE_DOES_NOT_EXIST)
         LOG("volume %lu: lower I/O (major %u) at %I64x+%lx failed: %08lx\n", vol->number, major, s->offset, s->length, Status);
@@ -338,7 +346,8 @@ static NTSTATUS slot_wait(wl_volume* vol, wl_slot* s, UCHAR major) {
     return Status;
 }
 
-// encrypts bytes pos..end of a write IRP (src: its mapped buffer) and sends them down
+// Encrypts bytes pos to end of a write IRP and sends them to the lower device. src is the IRP's
+// mapped buffer.
 static NTSTATUS write_range(wl_volume* vol, wl_worker* w, PIRP Irp, const uint8_t* src, ULONG pos, ULONG end) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     uint64_t offset = (uint64_t)IrpSp->Parameters.Write.ByteOffset.QuadPart;
@@ -361,7 +370,7 @@ static NTSTATUS write_range(wl_volume* vol, wl_worker* w, PIRP Irp, const uint8_
             break;
         }
 
-        // the caller's buffer is never modified (it may be a cache page, or be written twice)
+        // never modify the caller's buffer, as it could be a cache page or be written twice
         wl_crypt(vol, true, offset + pos, src + pos, s->buf, clen);
 
         slot_submit(vol, s, IRP_MJ_WRITE, vol->payload_offset + offset + pos, clen, sl_flags);
@@ -386,7 +395,8 @@ static NTSTATUS do_write(wl_volume* vol, wl_worker* w, PIRP Irp) {
     return write_range(vol, w, Irp, src, 0, IoGetCurrentIrpStackLocation(Irp)->Parameters.Write.Length);
 }
 
-// bytes of a split write are written (or failed): the last of them completes its IRP
+// Records that part of a split write has been written or has failed. After the last part, this
+// completes the IRP.
 static void split_account(wl_split* sp, NTSTATUS Status, ULONG bytes) {
     if (!NT_SUCCESS(Status))
         InterlockedCompareExchange(&sp->status, Status, STATUS_SUCCESS);
@@ -400,15 +410,17 @@ static void split_account(wl_split* sp, NTSTATUS Status, ULONG bytes) {
     }
 }
 
-// waits until none of the worker's slots has an I/O in flight (a split write's, from an earlier piece)
+// Waits until none of the worker's slots have I/O in progress, which can be left over from an
+// earlier piece of a split write.
 static void idle_slots(wl_volume* vol, wl_worker* w) {
     for (unsigned int i = 0; i < WL_SLOTS; i++)
         slot_wait(vol, &w->slot[i], IRP_MJ_WRITE);
 }
 
-/* Encrypts a piece of a split write and sends it down without waiting for it: slot_done
- * accounts each lower write. The piece's bytes that are never sent are accounted here. The
- * split (and the piece in it) may be gone once the last lower write is sent. */
+/* Encrypts a piece of a split write and sends it to the lower device without waiting. slot_done
+ * does the accounting for each write, and this function does it for any bytes that never get
+ * sent. Once the last write has been sent, the split might no longer exist, along with the piece
+ * in it. */
 static void process_piece(wl_volume* vol, wl_worker* w, wl_piece* p) {
     wl_split* sp = p->split;
     PIRP Irp = sp->irp;
@@ -425,13 +437,14 @@ static void process_piece(wl_volume* vol, wl_worker* w, wl_piece* p) {
         ULONG clen = end - pos > WL_CHUNK ? WL_CHUNK : end - pos;
 
         next = (next + 1) % WL_SLOTS;
-        slot_wait(vol, s, IRP_MJ_WRITE);    // only ever a split write's: its status is accounted
+        // this can only be from a split write, whose status has already been accounted for
+        slot_wait(vol, s, IRP_MJ_WRITE);
         if (vol->state == WINLUKS_STATE_DEAD) {
             Status = dead_status(vol, Irp);
             break;
         }
 
-        // the caller's buffer is never modified (it may be a cache page, or be written twice)
+        // never modify the caller's buffer, as it could be a cache page or be written twice
         wl_crypt(vol, true, offset + pos, src + pos, s->buf, clen);
 
         s->split = sp;
@@ -443,14 +456,17 @@ static void process_piece(wl_volume* vol, wl_worker* w, wl_piece* p) {
         split_account(sp, Status, end - pos);
 }
 
-/* A large write is shared out between the workers, so that it is encrypted on several CPUs
- * at once: NTFS sends the writes into a file it just sized one at a time (as the Cache
- * Manager its writes of up to 4 MiB), so the caller waits for each write's whole latency.
- * With the workers idle it gets a piece for each (of at least 128 KiB): pieces of 512 KiB
- * used two or three CPUs for a 1 MiB write, and sequential unbuffered NTFS writes stayed at
- * 2.9 GB/s against 4.8 for plain NTFS (on disks whose storage is allocated already). With
- * pieces queued already, the workers are busy with concurrent writes (ext4's, queue depth
- * 8): pieces of 512 KiB then, as more of them only cost more lower I/Os (7.5 -> 5.5 GB/s). */
+/* Splits a large write between the workers, so that several CPUs can encrypt it at the same
+ * time. When writing to a file that has just been extended, NTFS sends one write at a time, as
+ * does the cache manager for its writes of up to 4 MiB. The caller then has to wait for the
+ * whole latency of each one.
+ *
+ * If the workers are idle, each one gets a piece of at least 128 KiB. With pieces of 512 KiB, a
+ * 1 MiB write only used two or three CPUs, and sequential unbuffered writes on NTFS reached 2.9
+ * GB/s, compared to 4.8 without encryption (on disks whose storage was already allocated). If
+ * there are already pieces in the queue, the workers are busy with concurrent writes, such as
+ * from ext4 at a queue depth of 8. In that case we use pieces of 512 KiB, as smaller ones only
+ * cause more I/O to the lower device (5.5 instead of 7.5 GB/s). */
 static bool split_write(wl_volume* vol, PIRP Irp, ULONG length) {
     ULONG most = (length + WL_SPLIT_MIN - 1) / WL_SPLIT_MIN, piece, n;
     wl_split* sp;
@@ -491,7 +507,7 @@ static bool split_write(wl_volume* vol, PIRP Irp, ULONG length) {
     return true;
 }
 
-// Used if the caller's IRP doesn't have a spare stack location for the lower device.
+// Used if the caller's IRP doesn't have an unused stack location for the lower device.
 static NTSTATUS do_read_fallback(wl_volume* vol, wl_worker* w, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     uint64_t offset = (uint64_t)IrpSp->Parameters.Read.ByteOffset.QuadPart;
@@ -518,7 +534,7 @@ static NTSTATUS do_read_fallback(wl_volume* vol, wl_worker* w, PIRP Irp) {
         pos += clen;
     }
 
-    // the bounce buffer only ever held ciphertext
+    // the bounce buffer only ever contained ciphertext
     return Status;
 }
 
@@ -528,9 +544,9 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
     NTSTATUS Status;
     ULONG_PTR info = 0;
 
-    /* Only the work that uses the worker's slots waits for the lower writes of an earlier
-     * split write in them: the rest (decrypting, sending small requests down) would stand
-     * behind up to a megabyte of writes for nothing. */
+    /* Only wait for the writes of an earlier split write if we need the worker's slots.
+     * Decrypting and sending small requests doesn't, and would otherwise have to wait for up to
+     * a megabyte of writes. */
 
     if (work == WORK_READ_DECRYPT) {
         uint8_t* buf = map_irp_buffer(Irp);
@@ -546,10 +562,10 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
     } else if (work == WORK_FAST_WRITE && vol->state != WINLUKS_STATE_DEAD &&
                try_fast_write(vol, Irp, (uint64_t)IrpSp->Parameters.Write.ByteOffset.QuadPart,
                               IrpSp->Parameters.Write.Length)) {
-        return;     // fast_write_done finishes it
+        return;     // fast_write_done completes it
     } else if (work == WORK_FORWARD_READ && vol->state != WINLUKS_STATE_DEAD) {
         forward_read(vol, Irp);
-        return;     // read_done finishes it
+        return;     // read_done completes it
     } else if (work == WORK_WRITE || work == WORK_FAST_WRITE) {
         idle_slots(vol, w);
         Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : do_write(vol, w, Irp);
@@ -574,16 +590,16 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
     finish_irp(vol, Irp, Status, info);
 }
 
-/* Verifies the medium for the requests held; they go to the workers again if it's the same:
- * also those that are held meanwhile. (If it was changed once more after that, the device
- * refuses them again.) */
+/* Verifies the medium for the requests being held. If it's still the same, they go back to the
+ * workers, including any that were added in the meantime. If the medium has been changed again
+ * after that, the device refuses them again. */
 static void verify_medium(wl_volume* vol) {
     bool same = vol->state != WINLUKS_STATE_DEAD && wl_same_medium(vol);
     LIST_ENTRY list;
     LONG n = 0;
     KIRQL irql;
 
-    // from here on none is held any more; the requests held have rundown references
+    // From here on no more requests can be held. Those that are have rundown references.
     if (!same)
         wl_medium_lost(vol);
 
@@ -648,7 +664,8 @@ static void __stdcall worker_thread(void* context) {
             continue;
         }
 
-        // quick work first, but not forever: every eighth turn goes to the plain queue
+        // Do quick work first, except for every eighth time, so that the normal queue doesn't get
+        // starved.
         if ((++vol->turn & 7) == 0 && !IsListEmpty(&vol->queue))
             le = RemoveHeadList(&vol->queue);
         else if (!IsListEmpty(&vol->quick))
@@ -666,7 +683,7 @@ static void __stdcall worker_thread(void* context) {
         process_irp(vol, w, CONTAINING_RECORD(le, IRP, Tail.Overlay.ListEntry));
     }
 
-    // the stack is freed with the thread: no copies of round keys may be left in it
+    // the stack gets freed along with the thread, so don't leave any round keys in there
     luks_burn_stack();
 
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -702,7 +719,7 @@ static NTSTATUS alloc_slot(wl_volume* vol, wl_slot* s) {
 
     s->full_mdl = IoAllocateMdl(s->buf, WL_CHUNK, false, false, NULL);
     s->part_mdl = IoAllocateMdl(s->buf, WL_CHUNK, false, false, NULL);
-    // room for lower filters attaching later
+    // leave space for lower filters that get attached later
     s->irp = IoAllocateIrp((CCHAR)(vol->lower_dev->StackSize + 2), false);
 
     if (!s->full_mdl || !s->part_mdl || !s->irp) {
@@ -802,7 +819,8 @@ NTSTATUS wl_start_workers(wl_volume* vol) {
                 ZwClose(h);
 
                 if (!NT_SUCCESS(Status)) {
-                    // can't happen for our own fresh handle, but don't lose the thread
+                    // this can't fail for a handle that we've just created, but if it did, don't
+                    // lose track of the thread
                     w->thread = NULL;
                 }
             }
@@ -822,7 +840,8 @@ NTSTATUS wl_start_workers(wl_volume* vol) {
         return NT_SUCCESS(Status) ? STATUS_INSUFFICIENT_RESOURCES : Status;
     }
 
-    // Best-effort preallocation of async fast-write slots (workers handle fallback under low memory).
+    // Allocate the slots for asynchronous fast writes. If this fails because there isn't enough
+    // memory, workers do the writes instead.
     for (i = 0; i < WL_FAST_SLOTS; i++) {
         if (!NT_SUCCESS(alloc_fast_slot(vol, &vol->fast_slots[i])))
             break;
@@ -981,7 +1000,8 @@ static NTSTATUS __stdcall read_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
 
     InterlockedDecrement(&vol->inflight);
     if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information == length) {
-        // Inline AES-NI decryption for small/medium reads eliminates the worker-thread hop.
+        // Decrypt small and medium reads here if we can use AES-NI, which avoids having to switch
+        // to a worker thread.
         if (vol->hw_aes && length <= WL_INLINE_READ_MAX && KeGetCurrentIrql() <= DISPATCH_LEVEL &&
             IoGetRemainingStackSize() >= WL_BORROWED_STACK_MIN) {
             uint8_t* buf = map_irp_buffer(Irp);
@@ -1051,12 +1071,14 @@ static NTSTATUS __stdcall flush_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOI
 }
 
 static bool can_forward(wl_volume* vol, PIRP Irp) {
-    // our stack location plus every location the lower stack needs, and a device that takes
-    // the caller's MDL (a buffered one would look for a system buffer the IRP doesn't have)
+    // We need our own stack location plus as many as the lower stack does. The device also has to
+    // use the caller's MDL, as one with buffered I/O would expect a system buffer that the IRP
+    // doesn't have.
     return (vol->lower_dev->Flags & DO_DIRECT_IO) && Irp->CurrentLocation > vol->lower_dev->StackSize;
 }
 
-// sends a read (pending, checked, with a spare stack location) down; read_done decrypts it
+// Sends a read to the lower device, after which read_done decrypts it. The IRP has already been
+// checked and marked as pending, and has an unused stack location.
 static void forward_read(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION next;
     LONGLONG offset = IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.ByteOffset.QuadPart;
@@ -1085,7 +1107,7 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
     if (length == 0)
         return wl_complete(Irp, STATUS_SUCCESS, 0);
 
-    // disk semantics: whole sectors, inside the device
+    // as for a disk, this has to be whole sectors within the device
     if (offset < 0 || (uint64_t)offset % vol->sector_size || length % vol->sector_size || (uint64_t)offset > vol->length ||
         (uint64_t)length > vol->length - (uint64_t)offset)
         return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
@@ -1106,10 +1128,11 @@ static NTSTATUS volume_rw(wl_volume* vol, PIRP Irp) {
 
     IoMarkIrpPending(Irp);
 
-    /* With I/O already in flight (a queue of requests), small writes and reads go down from
-     * the workers: sending a request to the disk (and taking its completion interrupt) costs
-     * the CPU that sends it, and one thread queueing many requests would otherwise pay it all
-     * on one CPU. A lone request goes down at once, without the hop. */
+    /* If there's already I/O in progress, i.e. a queue of requests, let the workers send small
+     * reads and writes. Sending a request to the disk and handling its interrupt takes up time
+     * on the CPU that sends it. If a single thread queues many requests, all of this would
+     * happen on one CPU. If there's nothing else in progress, send the request immediately and
+     * avoid the switch. */
     busy = vol->num_workers > 1 && vol->inflight > 0;
     if (write) {
         if (busy && length <= WL_FAST_WRITE_CHUNK)
@@ -1160,7 +1183,7 @@ static NTSTATUS volume_flush(wl_volume* vol, PIRP Irp) {
 }
 
 /* ------------------------------------------------------------------------
- * Volume IOCTLs (whitelist; everything else is refused)
+ * Volume IOCTLs. We only allow those listed here and refuse all others.
  * ------------------------------------------------------------------------ */
 
 static void fill_geometry(wl_volume* vol, DISK_GEOMETRY* g) {
@@ -1171,7 +1194,7 @@ static void fill_geometry(wl_volume* vol, DISK_GEOMETRY* g) {
     g->MediaType = FixedMedia;
 }
 
-// (Structures with gaps between their fields are to be zeroed first: the caller sees those, too.)
+// If the structure has any padding the caller needs to zero it first, as it gets copied as well.
 static NTSTATUS answer(PIRP Irp, const void* data, ULONG len) {
     if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength < len)
         return wl_complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
@@ -1181,7 +1204,8 @@ static NTSTATUS answer(PIRP Irp, const void* data, ULONG len) {
     return wl_complete(Irp, STATUS_SUCCESS, len);
 }
 
-// A storage descriptor. Who has room for its header alone is told its size.
+// Returns a storage descriptor. If there's only enough room for its header, the caller gets told
+// the size.
 static NTSTATUS answer_descriptor(PIRP Irp, const void* d, ULONG len) {
     ULONG room = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
     STORAGE_DESCRIPTOR_HEADER* header = Irp->AssociatedIrp.SystemBuffer;
@@ -1203,14 +1227,14 @@ static NTSTATUS answer_descriptor(PIRP Irp, const void* d, ULONG len) {
 
 static NTSTATUS query_device(PIRP Irp) {
     struct {
-        STORAGE_DEVICE_DESCRIPTOR d; // (its last field is where the texts begin: they have a place of their own)
+        STORAGE_DEVICE_DESCRIPTOR d; // its last field is where the strings start, but we store those separately
         char vendor[sizeof(VOL_VENDOR)], product[sizeof(VOL_PRODUCT)], revision[sizeof(VOL_REVISION)];
     } a;
 
     RtlZeroMemory(&a, sizeof(a));
     a.d.Version = sizeof(STORAGE_DEVICE_DESCRIPTOR);
     a.d.Size = sizeof(a);
-    a.d.DeviceType = 0; // direct access
+    a.d.DeviceType = 0; // direct access device
     a.d.RemovableMedia = false;
     a.d.BusType = BusTypeVirtual;
     a.d.VendorIdOffset = (ULONG)((uint8_t*)a.vendor - (uint8_t*)&a);
@@ -1322,8 +1346,9 @@ static NTSTATUS ioctl_query_property(wl_volume* vol, PIRP Irp) {
     }
 }
 
-// The part of a range of the volume that may be discarded, as a range of the lower device: only whole sectors, so a
-// neighbouring sector's ciphertext is never touched. False: nothing is left of it.
+// Converts a range of the volume that can be discarded to one of the lower device. This only
+// includes whole sectors, so that we never touch a neighbouring sector's ciphertext. Returns false
+// if there's nothing left.
 static bool translate_range(const wl_volume* vol, const DEVICE_DATA_SET_RANGE* range, DEVICE_DATA_SET_RANGE* lower) {
     uint64_t mask = (uint64_t)vol->sector_size - 1, start = (uint64_t)range->StartingOffset, end;
 
@@ -1342,7 +1367,7 @@ static bool translate_range(const wl_volume* vol, const DEVICE_DATA_SET_RANGE* r
     return true;
 }
 
-// Sends it to the lower device.
+// Sends the TRIM to the lower device.
 static NTSTATUS trim_lower(wl_volume* vol, PIRP Irp, DEVICE_MANAGE_DATA_SET_ATTRIBUTES* trim) {
     ULONG len = trim->DataSetRangesOffset + trim->DataSetRangesLength;
     NTSTATUS Status;
@@ -1363,7 +1388,7 @@ static NTSTATUS trim_lower(wl_volume* vol, PIRP Irp, DEVICE_MANAGE_DATA_SET_ATTR
         LOG("volume %lu: TRIM of %lu bytes of ranges failed on the underlying device: %08lx\n", vol->number,
             trim->DataSetRangesLength, Status);
 
-    // TRIM is advisory: the next read or write has the medium verified
+    // TRIM is only a hint, so leave verifying the medium to the next read or write
     if (Status == STATUS_VERIFY_REQUIRED)
         Status = vol->state == WINLUKS_STATE_DEAD ? dead_status(vol, Irp) : STATUS_IO_DEVICE_ERROR;
 
@@ -1372,8 +1397,8 @@ static NTSTATUS trim_lower(wl_volume* vol, PIRP Irp, DEVICE_MANAGE_DATA_SET_ATTR
     return Status;
 }
 
-// TRIM: translated to the lower device if discards are allowed, otherwise a successful
-// no-op (TRIM is advisory; with discards off, nothing about free space may leak).
+// Handles TRIM. If discards are allowed we send it to the lower device. If not, we return success
+// without doing anything, as TRIM is only a hint, and we mustn't leak which space is free.
 static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     DEVICE_MANAGE_DATA_SET_ATTRIBUTES* dsm = Irp->AssociatedIrp.SystemBuffer;
@@ -1394,9 +1419,10 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     if (vol->readonly)
         return wl_complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
 
-    /* A TRIM that doesn't say its ranges are free (as file systems do) and doesn't waive
-     * zeros on later reads asks for zeros there: the volume can't give them (deallocated
-     * ciphertext decrypts to garbage), whatever the disk below does. Windows' own answer. */
+    /* If a TRIM neither says that its ranges are free, as filesystems do, nor allows later reads
+     * to return something other than zeroes, then the caller expects zeroes. We can't provide
+     * those whatever the lower device does, as trimmed ciphertext decrypts to garbage. This is
+     * the status that Windows uses for this. */
     if (!(dsm->Flags & (DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED | DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT)))
         return wl_complete(Irp, STATUS_TRIM_READ_ZERO_NOT_SUPPORTED, 0);
 
@@ -1435,7 +1461,8 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     if (m > 0) {
         out->Size = sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES);
         out->Action = DeviceDsmAction_Trim;
-        // to the disk below, trimmed payload ranges are free space: nobody may read them back
+        // as far as the lower disk is concerned, trimmed ranges of the payload are free space that
+        // nobody is going to read
         out->Flags = DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED;
         out->DataSetRangesOffset = ooff;
         out->DataSetRangesLength = m * sizeof(DEVICE_DATA_SET_RANGE);
@@ -1448,8 +1475,9 @@ static NTSTATUS ioctl_trim(wl_volume* vol, PIRP Irp) {
     return wl_complete(Irp, Status, 0);
 }
 
-// For the mount manager: a structure of size fixed whose variable part, len bytes, begins at offset. Its length is the
-// first field (a USHORT) of all of them.
+// Returns data to the mount manager. All of its structures begin with the length as a USHORT, and
+// have a variable part beginning at offset. len is the length of that, and fixed is the size of the
+// structure.
 static NTSTATUS answer_mountdev(PIRP Irp, const void* data, USHORT len, ULONG fixed, ULONG offset) {
     ULONG room = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
     uint8_t* out = Irp->AssociatedIrp.SystemBuffer;
@@ -1467,8 +1495,8 @@ static NTSTATUS answer_mountdev(PIRP Irp, const void* data, USHORT len, ULONG fi
     return wl_complete(Irp, STATUS_SUCCESS, offset + len);
 }
 
-// What the mount manager asks. It identifies us by name and unique ID, also while we're being deleted. False: it's
-// none of that.
+// Handles requests from the mount manager. It identifies us by name and unique ID, including while
+// we're being deleted. Returns false if this isn't one of its requests.
 static bool mountdev_ioctl(wl_volume* vol, PIRP Irp, ULONG code, NTSTATUS* Status) {
     switch (code) {
         case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME:
@@ -1546,7 +1574,7 @@ static NTSTATUS ioctl_verify(wl_volume* vol, PIRP Irp) {
 static NTSTATUS ioctl_check_verify(PIRP Irp) {
     ULONG changes = 0;
 
-    // who has no room for the number of media changes doesn't ask for it
+    // if there isn't enough room for the media change count, the caller doesn't want it
     if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength < sizeof(changes))
         return wl_complete(Irp, STATUS_SUCCESS, 0);
 
@@ -1558,7 +1586,8 @@ static NTSTATUS ioctl_hotplug_info(wl_volume* vol, PIRP Irp) {
 
     RtlZeroMemory(&h, sizeof(h));
     h.Size = sizeof(h);
-    // a hot-pluggable device never gets a paging file; fixed disks keep write caching enabled
+    // Windows never puts a paging file on a hot-pluggable device, and keeps write caching enabled
+    // for fixed disks
     h.MediaRemovable = vol->removable;
     h.DeviceHotplug = true;
     h.WriteCacheEnableOverride = !vol->removable;
@@ -1618,7 +1647,7 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
         case IOCTL_DISK_VERIFY:
             return ioctl_verify(vol, Irp);
 
-        // (format.com sets the type after formatting; there is no partition table)
+        // format.com sets the type after formatting, but we don't have a partition table
         case IOCTL_DISK_SET_PARTITION_INFO:
         case IOCTL_DISK_SET_PARTITION_INFO_EX:
         case IOCTL_DISK_IS_WRITABLE:
@@ -1655,7 +1684,7 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
             return wl_complete(Irp, STATUS_SUCCESS, 0);
 
         case IOCTL_VOLUME_IS_OFFLINE:
-            return wl_complete(Irp, STATUS_UNSUCCESSFUL, 0);   // "not offline"
+            return wl_complete(Irp, STATUS_UNSUCCESSFUL, 0);   // means that it's not offline
 
         case IOCTL_VOLUME_GET_GPT_ATTRIBUTES:
             return answer(Irp, &gpt, sizeof(gpt));
@@ -1663,11 +1692,11 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
         case IOCTL_VOLUME_IS_DYNAMIC:
             return answer(Irp, &dynamic, sizeof(dynamic));
 
-        // Explicitly refused: these would let callers find or address the ciphertext
-        // device behind us (and write around the encryption).
+        // We have to refuse these. They would let callers find or address the device containing the
+        // ciphertext, and write to it without encryption.
         case IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS:
         case IOCTL_STORAGE_GET_DEVICE_NUMBER:
-        // (as are SCSI/ATA pass-through, layout and firmware IOCTLs, by the default)
+        // this includes SCSI and ATA pass-through, layout and firmware IOCTLs
         default:
             LOG("volume %lu: refusing IOCTL %08lx\n", vol->number, code);
             return wl_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
@@ -1678,15 +1707,17 @@ static NTSTATUS volume_ioctl(wl_volume* vol, PIRP Irp) {
  * Dispatch
  * ------------------------------------------------------------------------ */
 
-/* IRP_MN_QUERY_DEVICE_RELATIONS / TargetDeviceRelation (IoGetRelatedTargetDevice): we're not
- * a PnP device, so we name the underlying device's PDO. Handle-based device notifications
- * (RegisterDeviceNotification on a handle to a file on our volume, as Explorer does) and
- * the file system's volume events (FsRtlNotifyVolumeEvent: lock, dismount, ...) go there:
- * Explorer lets go of the drive when it's locked for closing or the disk is removed.
- * Only for a file: attaching a virtual disk (VHDX) kept on our volume, Windows' vhdmp.sys asks
- * without one, and never gives the reference back. With an ordinary volume that's an object of
- * the volume manager; here it would be the disk itself, whose driver then couldn't unload after
- * the disk's removal: no NVMe disk started again until the next boot. */
+/* Handles IRP_MN_QUERY_DEVICE_RELATIONS for TargetDeviceRelation (IoGetRelatedTargetDevice). As
+ * we're not a PnP device we return the PDO of the lower device. This receives device
+ * notifications for handles, for which Explorer registers with RegisterDeviceNotification, and
+ * the filesystem's volume events (FsRtlNotifyVolumeEvent), such as locking and dismounting. It's
+ * how Explorer knows to let go of the drive when it's locked for closing or the disk is removed.
+ *
+ * We only do this if there's a file object. When attaching a virtual disk stored on our volume,
+ * vhdmp.sys asks without one and never drops the reference that it gets. For a normal volume
+ * that would be an object of the volume manager. In our case it would be the actual disk, whose
+ * driver then couldn't be unloaded after the disk is removed. No NVMe disk would start again
+ * until the next reboot. */
 static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
     PDEVICE_OBJECT top;
     PIRP Irp2;
@@ -1725,7 +1756,7 @@ static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
     ObDereferenceObject(top);
     ExReleaseRundownProtection(&vol->rundown);
 
-    // the relations (a referenced PDO) become the caller's
+    // the relations now belong to the caller, including the reference to the PDO
     if (NT_SUCCESS(Status) && iosb.Information) {
         Irp->IoStatus.Information = iosb.Information;
         return wl_complete(Irp, STATUS_SUCCESS, iosb.Information);
@@ -1736,32 +1767,32 @@ static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
     return Status;
 }
 
-// what makes a direct open a program using the raw volume
+// If a direct open has any of these, it's a program using the raw volume.
 #define DATA_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)
-#define WL_DATA_OPEN 0x574c4430   // FsContext2 of such a file object
+#define WL_DATA_OPEN 0x574c4430   // FsContext2 of its file object
 
 NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
     switch (IrpSp->MajorFunction) {
         case IRP_MJ_CREATE: {
-            /* Allowed in every state: during teardown the mount manager must still be able to
-             * open us (a direct device open) to find our mount points. Nothing can mount any
-             * more (VPB_LOCKED), and reads and writes fail once we aren't active. */
+            /* This has to work in any state, as the mount manager opens us during teardown to
+             * find our mount points. This is a direct device open. Nothing can be mounted at
+             * that point (VPB_LOCKED), and reads and writes fail once we're no longer active. */
             LONG n;
             PIO_SECURITY_CONTEXT sc = IrpSp->Parameters.Create.SecurityContext;
 
-            /* Only the volume itself can be opened here. A name (or an open relative to a
-             * direct handle) belongs to a mounted file system; one that reaches us bypassed it
-             * (no file system mounted, e.g. during teardown), and must not get anywhere. */
+            /* Only allow the volume itself to be opened. A name, or an open relative to one of
+             * these handles, belongs to a mounted filesystem, and has bypassed it if it gets
+             * here. This happens if there's no filesystem mounted, such as during teardown. */
             if (IrpSp->FileObject && (IrpSp->FileObject->FileName.Length > 0 || IrpSp->FileObject->RelatedFileObject))
                 return wl_complete(Irp, STATUS_ACCESS_DENIED, 0);
 
             n = InterlockedIncrement(&vol->direct_opens);
 
-            /* A program reading or writing the raw volume (Windows' own opens only ask for
-             * attributes): marked in the file object (ours: no file system owns it), counted
-             * until its cleanup. */
+            /* A program wants to read or write the raw volume, while Windows' own opens only ask
+             * for attributes. Mark this in the file object, which belongs to us rather than a
+             * filesystem, and count it until its cleanup. */
             if (sc && IrpSp->FileObject && (sc->DesiredAccess & DATA_ACCESS)) {
                 IrpSp->FileObject->FsContext2 = (PVOID)WL_DATA_OPEN;
                 InterlockedIncrement(&vol->data_opens);

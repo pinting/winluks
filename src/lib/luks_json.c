@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Strict, bounded JSON parser (RFC 8259) for LUKS2 metadata. The input is
- * untrusted: depth, node count and object size are limited, strings must be
- * valid UTF-8 without embedded NULs, and duplicate member names are refused. */
+/* A strict JSON parser (RFC 8259) for the metadata of LUKS2. We can't trust the input, so there
+ * are limits on the depth, number of nodes and size of objects. Strings have to be valid UTF-8
+ * without any nulls, and duplicate names in an object are refused. */
 
 #include "luks_user.h"
 #include <string.h>
@@ -18,7 +18,7 @@
 typedef struct arena_block {
     struct arena_block* next;
     size_t used, size;
-    // data follows, 16-byte aligned
+    // followed by the data, aligned to 16 bytes
 } arena_block;
 
 #define ARENA_HDR   ((sizeof(arena_block) + 15) & ~(size_t)15)
@@ -144,7 +144,7 @@ static size_t put_utf8(char* out, uint32_t cp) {
     }
 }
 
-// Length of a valid UTF-8 sequence starting at p, or 0.
+// Returns the length of the UTF-8 sequence at p, or 0 if it's invalid.
 static size_t utf8_seq(const uint8_t* p, const uint8_t* end) {
     uint32_t cp;
     size_t n, i;
@@ -173,7 +173,7 @@ static size_t utf8_seq(const uint8_t* p, const uint8_t* end) {
         cp = (cp << 6) | (p[i] & 0x3f);
     }
 
-    // overlong forms, surrogates, out of range
+    // overlong encodings, surrogates, and values that are out of range
     if ((n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
         cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
         return 0;
@@ -189,7 +189,8 @@ static bool parse_string(parser* ps, char** out) {
     ps->p++; // opening quote
     start = ps->p;
 
-    // find the closing quote to size the buffer (the decoded string is never longer)
+    // Find the closing quote, to know how large the buffer has to be. The decoded string is never
+    // longer than this.
     while (ps->p < ps->end && *ps->p != '"') {
         if (*ps->p == '\\') {
             ps->p++;
@@ -256,7 +257,7 @@ static bool parse_string(parser* ps, char** out) {
                     if (cp == 0)
                         return fail(ps, "NUL in string");
 
-                    // a \u escape (6 or 12 chars) never decodes to more bytes than it occupies
+                    // a \u escape of 6 or 12 characters never decodes to more bytes than that
                     n += put_utf8(s + n, cp);
                     break;
                 }

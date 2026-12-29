@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Sector cipher known-answer tests, shared by the driver (run at load and for
- * both the software and the AES-NI paths) and the host unit tests. */
+/* Self-tests for the encryption of sectors, using known answers. The driver runs these for both
+ * the software cipher and AES-NI when it's loaded, and they're also part of the unit tests on
+ * the host. */
 
 #include "luks_crypto.h"
 #include "luks_selftest_vectors.h"
@@ -20,7 +21,7 @@ void luks_crypto_crypt(const luks_crypto_ctx* ctx, bool encrypt, uint64_t start_
             uint64_t left;
 
             iv &= 0xffffffff;
-            // sectors until the 32-bit IV wraps
+            // number of sectors before the 32-bit IV wraps around
             left = ((0x100000000ULL - iv) + ctx->iv_step - 1) / ctx->iv_step;
             if ((uint64_t)run / ctx->sector_size > left)
                 run = (size_t)left * ctx->sector_size;
@@ -60,7 +61,7 @@ int luks_crypto_selftest(bool use_hw, uint8_t* scratch, luks_crypto_ctx* ctx) {
             break;
         }
 
-        // out of place, then in place, then decrypt both ways
+        // Encrypt to a different buffer and in place, and then decrypt in both ways.
         luks_crypto_crypt(ctx, true, tc->start_iv, tc->iv32 != 0, pt, ct, len, use_hw);
         calc_sha256(hash, ct, len);
         if (memcmp(hash, tc->sha256, 32)) {

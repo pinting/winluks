@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Minimal modal Win32 passphrase dialog. */
+/* A simple modal dialog for entering the passphrase. */
 
 #include "tray.h"
 
@@ -111,7 +111,8 @@ bool tray_prompt_password(HINSTANCE inst, const WCHAR* prompt_text, WCHAR* out, 
     MSG msg;
     while (!st.done) {
         if (GetMessageW(&msg, NULL, 0, 0) <= 0) {
-            // "Exit" in the tray menu meanwhile: the main loop must see it too, or the process stays
+            // If the user chose "Exit" from the tray menu in the meantime, pass this on to the main
+            // loop, as otherwise the process would keep running.
             DestroyWindow(dlg);
             PostQuitMessage(0);
             break;

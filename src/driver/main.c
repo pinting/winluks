@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Driver entry, control device, dispatch routing, log ring, unload and shutdown. */
+/* Driver entry, the control device, dispatch routines, the log's ring buffer, unload and
+ * shutdown. */
 
 #include "winluks.h"
 #include <stdarg.h>
@@ -28,7 +29,8 @@ void wl_log(const char* fmt, ...) {
 
     KeQuerySystemTime(&t);
 
-    // seconds.milliseconds since boot-ish: good enough to order events
+    // Seconds and milliseconds since about boot time. This is good enough for telling the order of
+    // events.
     pre = 0;
     {
         uint64_t ms = (uint64_t)(KeQueryInterruptTime() / 10000);
@@ -90,7 +92,7 @@ static ULONG log_copy(char* out, ULONG outlen) {
     total = log_wrapped ? WL_LOG_SIZE : log_pos;
     start = log_wrapped ? log_pos : 0;
 
-    // newest data matters most: skip the oldest if the buffer is small
+    // If the buffer is too small, skip the oldest messages, as the latest ones are more important.
     if (total > outlen) {
         start = (start + (total - outlen)) % WL_LOG_SIZE;
         total = outlen;
@@ -115,8 +117,8 @@ NTSTATUS wl_complete(PIRP Irp, NTSTATUS Status, ULONG_PTR information) {
     return Status;
 }
 
-// DriverUnload is only offered while no volume exists, so "sc stop" can't pull a
-// live volume out from under a file system.
+// We only have a DriverUnload while there are no volumes, so that "sc stop" can't take away a
+// volume that a filesystem is using.
 void wl_update_unload(void) {
     wl.drvobj->DriverUnload = (wl.num_volumes == 0 && !wl.shutting_down) ? wl.unload : NULL;
 }
@@ -167,7 +169,8 @@ static NTSTATUS control_dispatch(PIRP Irp) {
             return wl_complete(Irp, STATUS_SUCCESS, 0);
 
         case IRP_MJ_SHUTDOWN:
-            // last-chance shutdown: the file systems have flushed through us by now
+            // The last call during shutdown. The filesystems have already written everything
+            // through us.
             LOG("system shutdown: flushing lower devices\n");
             InterlockedExchange(&wl.shutting_down, 1);
             wl_flush_all_lower();
@@ -198,7 +201,7 @@ static NTSTATUS control_dispatch(PIRP Irp) {
 
         case IOCTL_WINLUKS_OPEN:
             if (!have_manage_volume_privilege(Irp)) {
-                // the request holds a key: don't leave it in the system buffer
+                // the request contains a key, so don't leave it in the system buffer
                 RtlSecureZeroMemory(Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.DeviceIoControl.InputBufferLength);
                 Status = wl_complete(Irp, STATUS_PRIVILEGE_NOT_HELD, 0);
             } else if (wl.shutting_down) {
@@ -238,13 +241,14 @@ static NTSTATUS __stdcall wl_dispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     return wl_complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
-/* Volume device names (\Device\WinLuksVolumeN) must not repeat within a boot, also across
- * an unload and a new load of the driver (an update): the mount manager has no removal
- * request for a volume that isn't a PnP device, so it keeps knowing a closed volume's name,
- * and takes a new volume arriving under that name for the old one. That volume then gets no
- * volume GUID name (\??\Volume{...}), and whatever needs one fails ("fsutil volume
- * dismount": "requires a local volume"). The last number given out is kept in a volatile
- * key under the service key, which Windows drops at the next restart. */
+/* The names of volume devices (\Device\WinLuksVolumeN) can't be reused before the next restart,
+ * even if the driver is unloaded and loaded again for an update. As our volumes aren't PnP
+ * devices, the mount manager never gets told that one has been removed, and still knows the
+ * names of closed volumes. If a new volume uses one of these names, the mount manager mistakes
+ * it for the old one and doesn't give it a volume GUID name (\??\Volume{...}). Anything that
+ * needs one then fails, such as "fsutil volume dismount", which says that it "requires a local
+ * volume". So we store the last number used in a volatile key below the service's key, which
+ * Windows deletes at the next restart. */
 #define WL_STATE_VALUE L"LastVolumeNumber"
 
 static void boot_state_open(PUNICODE_STRING RegistryPath) {
@@ -299,10 +303,10 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
 
     InterlockedExchange(&wl.shutting_down, 1);
 
-    // no control request in progress after this, and none can start
+    // after this there are no control requests in progress, and no new ones can start
     ExWaitForRundownProtectionRelease(&wl.ctl_rundown);
 
-    // only possible if an open raced with the unload request
+    // there can only be volumes if one was opened at the same time as the unload request
     wl_close_all(true);
 
     wl_power_uninit();
@@ -311,8 +315,9 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
     IoDeleteSymbolicLink(&wl.link_name);
     IoDeleteDevice(wl.ctldev);
 
-    /* A completion routine lets go of its volume (the rundown) a few instructions before it
-     * returns: nothing waits for those, and they're in the image about to be unloaded. */
+    /* When a completion routine drops its reference to the volume, it still has a few
+     * instructions left before it returns. Nothing else waits for these, and their code is about
+     * to be unloaded. */
     KeFlushQueuedDpcs();
     {
         LARGE_INTEGER t;
@@ -331,9 +336,10 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
     }
 }
 
-// Runs the known-answer tests (software AES, then AES-NI if the CPU has it). Called with
-// selftest_lock held. A test that gives wrong results is final (nothing may be unlocked with
-// broken crypto); not getting the memory to run it isn't: the next open tries again.
+// Runs the known-answer tests, first for the software AES and then for AES-NI if the CPU has it.
+// Called with selftest_lock held. If a test produces the wrong result that's final, as we can't
+// unlock anything if the encryption doesn't work. If we couldn't get the memory for it, the next
+// open tries again.
 static void run_selftest(void) {
     uint8_t* scratch = ExAllocatePoolWithTag(NonPagedPoolNx, LUKS_SELFTEST_SCRATCH, WL_TAG);
     luks_crypto_ctx* ctx = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(luks_crypto_ctx), WL_TAG);
@@ -379,8 +385,9 @@ end:
         ExFreePoolWithTag(ctx, WL_TAG);
 }
 
-// For opens: STATUS_SUCCESS once the self-test has passed; STATUS_INTERNAL_ERROR if it failed;
-// STATUS_INSUFFICIENT_RESOURCES if it still can't run (try again later). PASSIVE_LEVEL.
+// Called when opening a volume, at PASSIVE_LEVEL. Returns STATUS_SUCCESS if the self-test has
+// passed, STATUS_INTERNAL_ERROR if it failed, and STATUS_INSUFFICIENT_RESOURCES if there still
+// isn't enough memory to run it, in which case it can be tried again later.
 NTSTATUS wl_ensure_selftest(void) {
     LONG st = *(volatile LONG*)&wl.selftest;
 
@@ -444,14 +451,15 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
     ext = wl.ctldev->DeviceExtension;
     ext->type = WL_TYPE_CONTROL;
 
-    // SYSTEM and Administrators only: the control device unlocks volumes
+    // the control device can unlock volumes, so only allow SYSTEM and Administrators
     Status = wl_set_device_sd(wl.ctldev, true);
     if (!NT_SUCCESS(Status)) {
         IoDeleteDevice(wl.ctldev);
         goto fail;
     }
 
-    // without it a hibernation could write a volume key to disk: no driver then
+    // Without this, a volume key could be written to disk by hibernation, so don't load the driver
+    // if it fails.
     Status = wl_power_init();
     if (!NT_SUCCESS(Status)) {
         LOG("wl_power_init returned %08lx\n", Status);

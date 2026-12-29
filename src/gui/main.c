@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* WinLUKS system tray entry point, notification icon, popup menu, and UAC elevation. */
+/* The entry point of the WinLUKS tray program, its icon and menu, and elevation using UAC. */
 
 #include "tray.h"
 #include <shlobj.h>
@@ -140,7 +140,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_COMMAND: {
             UINT id = LOWORD(wParam);
-            tray_drive d;   // a copy: a click on the icon while a dialog is open lists the drives again
+            tray_drive d;   // Make a copy, as clicking on the icon while a dialog is open updates the list of drives.
             if (id == ID_EXIT) {
                 DestroyWindow(hwnd);
                 return 0;

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Windows plumbing for winluks.exe. Functions return Win32 error codes. */
+/* Windows-specific functions for winluks.exe. These return Win32 error codes. */
 
 #pragma once
 
@@ -14,16 +14,16 @@
 // ---- driver ----
 
 DWORD wl_enable_privilege(const WCHAR* name);
-// Opens \\.\WinLuks, starting the service if it is installed but stopped.
+// Opens \\.\WinLuks. If the service is installed but not running, this starts it.
 DWORD wl_open_control(HANDLE* h);
 DWORD wl_driver_version(HANDLE ctl, winluks_version_reply* r);
 bool wl_hibernation_on(void);
 bool wl_removable_refused(HANDLE h);
-// *out is malloc'd
+// *out has to be freed by the caller
 DWORD wl_driver_list(HANDLE ctl, winluks_list_reply** out);
 DWORD wl_driver_open(HANDLE ctl, winluks_open_request* req, winluks_open_reply* reply);
 DWORD wl_driver_close(HANDLE ctl, uint32_t number, const uint8_t* uuid, uint32_t flags);
-// *text is malloc'd
+// *text has to be freed by the caller
 DWORD wl_driver_log(HANDLE ctl, char** text, DWORD* len);
 
 // ---- service ----
@@ -32,32 +32,33 @@ DWORD wl_service_install(const WCHAR* sys_path, bool allow_removable);
 DWORD wl_service_uninstall(void);
 DWORD wl_service_start(void);
 bool wl_service_installed(void);
-DWORD wl_service_state(void);       // SERVICE_RUNNING etc., 0 if not installed
+DWORD wl_service_state(void);       // SERVICE_RUNNING etc., or 0 if it isn't installed
 
 // ---- devices ----
 
 typedef struct {
-    WCHAR nt_path[96];          // \Device\HarddiskN\PartitionM (M = 0: whole disk)
-    WCHAR name[24];             // diskNpM / diskN
+    WCHAR nt_path[96];          // \Device\HarddiskN\PartitionM, with M being 0 for the whole disk
+    WCHAR name[24];             // diskNpM or diskN
     DWORD disk, partition;
     uint64_t length;
     bool gpt;
     GUID gpt_type;
-    GUID gpt_id;                // the partition's own GUID (PARTUUID=)
+    GUID gpt_id;                // GUID of the partition itself (PARTUUID=)
     BYTE mbr_type;
-    bool accessible;            // header could be read
+    bool accessible;            // whether we were able to read the header
     bool is_luks;
     int luks_version;
     uint8_t uuid[16];
     char label[49];
 } wl_device;
 
-// *devs is malloc'd. Lists every partition and every disk, LUKS or not.
+// Lists all disks and partitions, whether they contain LUKS or not. *devs has to be freed by the
+// caller.
 DWORD wl_enum_devices(wl_device** devs, size_t* n);
-// Resolves "diskNpM", "diskN", "\\.\PhysicalDriveN", "\Device\..." or "UUID=..." to an NT path.
+// Converts "diskNpM", "diskN", "\\.\PhysicalDriveN", "\Device\..." or "UUID=..." to an NT path.
 DWORD wl_resolve_device(const WCHAR* arg, WCHAR* nt_path, size_t chars, wl_device* info);
 
-// Sector-aligning reader on a device (NT path) or a file; usable as luks_read_fn.
+// Reads whole sectors from a device (NT path) or file. Can be used as a luks_read_fn.
 typedef struct {
     HANDLE h;
     uint64_t size;
@@ -72,13 +73,14 @@ void wl_reader_close(wl_reader* r);
 
 // ---- mount manager ----
 
-// Symbolic links of a device (e.g. \DosDevices\L:, \??\Volume{...}); *links is a
-// malloc'd array of malloc'd strings.
+// Returns the symbolic links of a device, such as \DosDevices\L: and \??\Volume{...}. *links and
+// all of the strings in it have to be freed by the caller.
 DWORD wl_mm_query_links(const WCHAR* devname, WCHAR*** links, size_t* n);
 void wl_mm_free_links(WCHAR** links, size_t n);
 DWORD wl_mm_create_point(const WCHAR* link, const WCHAR* devname);
 DWORD wl_mm_delete_point(const WCHAR* link);
-// Drive letter (L'A'..L'Z') of a device, or 0. volname gets \\?\Volume{...}\ if not NULL.
+// Returns the drive letter of a device (L'A' to L'Z'), or 0. If volname isn't NULL it's set to
+// \\?\Volume{...}\.
 WCHAR wl_device_letter(const WCHAR* devname, WCHAR* volname, size_t chars);
 WCHAR wl_first_free_letter(void);
 void wl_notify_shell(WCHAR letter, bool arrival);

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Informational commands: version, log, list, status, and dump. */
+/* The commands for showing information: version, log, list, status and dump. */
 
 #include "cli.h"
 #include <stdio.h>

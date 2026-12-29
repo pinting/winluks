@@ -24,7 +24,7 @@ static int hexval(uint8_t c) {
     return -1;
 }
 
-// The UUID text at offset 168 of a LUKS header equals uuid
+// Whether the UUID of a LUKS header, which is stored as text at offset 168, is equal to uuid.
 static int luks_uuid_is(const uint8_t* hdr, const uint8_t uuid[16]) {
     const uint8_t* s = hdr + 168;
     int j = 0;
@@ -47,11 +47,13 @@ static int luks_uuid_is(const uint8_t* hdr, const uint8_t uuid[16]) {
     return s[36] == 0;
 }
 
-/* An MBR whose partition table makes sense: a protective or real table. Random ciphertext
- * passes the 0x55AA test once in 65536 sectors, but also having a plausible entry (status
- * 0x00/0x80, a type, a start and length inside the device) is far rarer than that. */
+/* Whether this is an MBR with a sensible partition table, which can also be a protective one.
+ * One in 65536 sectors of random ciphertext has the 0x55AA signature. But we also check for a
+ * plausible entry, with a status of 0x00 or 0x80, a type, and a range within the device, which
+ * makes a false match much less likely. */
 static int plausible_mbr(const uint8_t* b, uint64_t dev_bytes) {
-    // in 512-byte units: a table written for 512-byte sectors may sit on a 4096-byte-sector disk
+    // Use units of 512 bytes, as the table might have been written for 512-byte sectors even if the
+    // disk's are 4096 bytes.
     uint64_t dev_sectors = dev_bytes / 512;
     int entries = 0;
 
@@ -62,14 +64,14 @@ static int plausible_mbr(const uint8_t* b, uint64_t dev_bytes) {
         const uint8_t* e = b + 446 + 16 * i;
         uint32_t start = le32(e + 8), count = le32(e + 12);
 
-        if (e[4] == 0 && start == 0 && count == 0) {   // unused
+        if (e[4] == 0 && start == 0 && count == 0) {   // unused entry
             if (e[0] != 0)
                 return 0;
             continue;
         }
         if ((e[0] != 0 && e[0] != 0x80) || e[4] == 0 || start == 0 || count == 0)
             return 0;
-        // a protective MBR's 0xFFFFFFFF length means "the rest of the disk"
+        // In a protective MBR, a length of 0xFFFFFFFF means the rest of the disk.
         if (count != 0xffffffff && dev_sectors && (uint64_t)start + count > dev_sectors)
             return 0;
         entries++;
@@ -85,7 +87,7 @@ const char* luks_foreign_signature(const uint8_t* buf, size_t len, uint32_t sect
 
     if (same(buf, "LUKS\xba\xbe", 6) || same(buf, "SKUL\xba\xbe", 6)) {
         if (len >= 512 && luks_uuid_is(buf, uuid))
-            return NULL;   // a copy of the same header
+            return NULL;   // this is a copy of the same header
         return "the LUKS header of another container";
     }
 
@@ -102,19 +104,21 @@ const char* luks_foreign_signature(const uint8_t* buf, size_t len, uint32_t sect
 
     if (sector >= 512 && len >= (size_t)sector + 8 && same(buf + sector, "EFI PART", 8))
         return "a GPT partition table";
-    // with 4096-byte sectors a GPT header could also be at 512 if the disk was partitioned elsewhere
+    // If the disk was partitioned elsewhere, there could be a GPT header at 512 even with 4096-byte
+    // sectors.
     if (len >= 520 && same(buf + 512, "EFI PART", 8))
         return "a GPT partition table";
 
     if (plausible_mbr(buf, dev_bytes))
         return "an MBR partition table";
 
-    // ext2/3/4 (Linux): the superblock's magic at 1024 + 56
+    // ext2, ext3 and ext4, whose superblock has its magic number at 1024 + 56
     if (len >= 1024 + 58 && buf[1024 + 56] == 0x53 && buf[1024 + 57] == 0xef && le32(buf + 1024 + 24) <= 6 &&
         le32(buf + 1024 + 4) != 0)
         return "an ext2/3/4 file system";
 
-    // the others Linux makes, by magics of at least four bytes: ciphertext doesn't have them by chance
+    // Other filesystems used on Linux, for which the magic number has at least four bytes. These
+    // are very unlikely to be in ciphertext by chance.
     if (len >= 65536 + 72 && same(buf + 65536 + 64, "_BHRfS_M", 8))
         return "a Btrfs file system";
     if (same(buf, "XFSB", 4))

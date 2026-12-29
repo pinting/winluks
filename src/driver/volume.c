@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Volume lifecycle: open (unlock), close, PnP removal of the underlying device,
- * mount manager registration. */
+/* Volumes from beginning to end: unlocking, closing, dealing with the removal of the lower
+ * device, and registering with the mount manager. */
 
 #include "winluks.h"
 #include "luks_foreign.h"
@@ -45,11 +45,11 @@ static void unlock_list(void) {
  * Security descriptors
  * ------------------------------------------------------------------------ */
 
-// Control device: SYSTEM and Administrators only.
-// Volumes: the same, plus Everyone may open the volume itself to read its attributes (as
-// Explorer and others do), but not to read the raw plaintext. This ACL applies to direct
-// opens of the volume only; files are protected by the file system's own ACLs.
-// A device whose ACL couldn't be set must not be used: the default lets everyone read it.
+// The control device is only accessible to SYSTEM and Administrators. For volumes, everybody else
+// can also open the volume itself to read its attributes, as Explorer does, but not to read the
+// plaintext. This ACL only applies when opening the volume directly, as files are protected by the
+// filesystem's ACLs. If setting the ACL fails we can't use the device, as by default everybody
+// would be able to read it.
 NTSTATUS wl_set_device_sd(PDEVICE_OBJECT devobj, bool admins_only) {
     static sid2 system_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_LOCAL_SYSTEM_RID, 0 } };
     static sid2 admins_sid = { SID_REVISION, 2, { SECURITY_NT_AUTHORITY }, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS } };
@@ -227,7 +227,8 @@ static NTSTATUS mountmgr_arrival(wl_volume* vol) {
     return Status;
 }
 
-// Removes every mount point (drive letters, Volume{GUID}, folder mounts) of the volume.
+// Removes all mount points of the volume, i.e. drive letters, Volume{GUID} names and mounts in
+// directories.
 static NTSTATUS mountmgr_delete_points(wl_volume* vol) {
     ULONG inlen = sizeof(MOUNTMGR_MOUNT_POINT) + vol->devname.Length;
     ULONG outlen = 16384;
@@ -274,14 +275,14 @@ static NTSTATUS mountmgr_delete_points(wl_volume* vol) {
 }
 
 /* ------------------------------------------------------------------------
- * PnP notifications on the underlying device
+ * PnP notifications for the lower device
  * ------------------------------------------------------------------------ */
 
 typedef struct {
     PIO_WORKITEM work_item;
     wl_volume* vol;
-    bool teardown;          // surprise removal: forced teardown
-    bool unregister;        // deferred unregistration after a teardown from the callback
+    bool teardown;          // force a teardown after a surprise removal
+    bool unregister;        // unregister the notification, after a teardown that was started by its callback
     PVOID notify;
 } wl_work;
 
@@ -326,15 +327,15 @@ static void __stdcall work_routine(PDEVICE_OBJECT DeviceObject, PVOID context) {
     ObDereferenceObject(devobj);
 }
 
-/* Queues the volume's work item, allocated when it was opened: the two PnP paths that need it
- * (teardown after a surprise removal; unregistering the notification after a teardown from the
- * callback) must not fail for want of memory, and a volume takes at most one of them (a teardown
- * makes later notifications return early). */
+/* Queues the volume's work item, which was allocated when opening it. This is used for teardown
+ * after a surprise removal, and for unregistering the notification after a teardown from its
+ * callback. Neither of these can be allowed to fail because of memory. A volume only ever needs
+ * one of them, as after a teardown any later notifications return early. */
 static bool queue_work(wl_volume* vol, bool teardown, bool unregister, PVOID notify) {
     wl_work* w = InterlockedExchangePointer(&vol->work, NULL);
 
     if (!w)
-        w = alloc_work();       // not expected: the preallocated one is used at most once
+        w = alloc_work();       // This shouldn't happen, as the one allocated in advance is only used once.
     if (!w)
         return false;
 
@@ -350,17 +351,17 @@ static bool queue_work(wl_volume* vol, bool teardown, bool unregister, PVOID not
     return true;
 }
 
-/* The lower device wanted its medium verified, and it's gone or another one (wl_same_medium).
- * Like a surprise removal: no request may reach it any more.
- * Called at up to DISPATCH_LEVEL by a request in flight, whose rundown reference keeps a
- * teardown from going past the point where it clears DO_VERIFY_VOLUME. */
+/* Called if the lower device wanted us to verify its medium, and it's gone or has been changed
+ * (wl_same_medium). As with a surprise removal, we can't send any more requests to it. Can be
+ * called at up to DISPATCH_LEVEL by a request in progress. Its rundown reference prevents a
+ * teardown from getting past the point where it clears DO_VERIFY_VOLUME. */
 void wl_medium_lost(wl_volume* vol) {
     LONG known;
 
     if (vol->state == WINLUKS_STATE_DEAD)
         return;
 
-    // first of all: a close under way that fails looks at it (teardown_failed)
+    // do this first, as teardown_failed checks it if a close in progress fails
     known = InterlockedExchange(&vol->device_gone, 1);
 
     vol->devobj->Flags |= DO_VERIFY_VOLUME;
@@ -382,13 +383,14 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
     NTSTATUS Status;
 
     if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE)) {
-        // a close under way may still fail (files in use) and leave the volume open
+        // A close that's in progress might still fail because of open files, leaving the volume
+        // open.
         if (InterlockedCompareExchange(&vol->teardown_started, 0, 0))
             return vol->state == WINLUKS_STATE_DEAD ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 
         LOG("volume %lu: underlying device query-remove\n", vol->number);
 
-        // Safe removal: allowed only if the file system can be dismounted cleanly.
+        // Only allow a safe removal if the filesystem can be dismounted cleanly.
         Status = wl_teardown(vol, false, false, true);
         if (!NT_SUCCESS(Status)) {
             LOG("volume %lu: vetoing removal (%08lx)\n", vol->number, Status);
@@ -397,7 +399,7 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
 
         return STATUS_SUCCESS;
     } else if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE)) {
-        // first of all: a close under way that fails looks at it (teardown_failed)
+        // do this first, as teardown_failed checks it if a close in progress fails
         InterlockedExchange(&vol->device_gone, 1);
 
         if (InterlockedCompareExchange(&vol->teardown_started, 0, 0))
@@ -405,9 +407,9 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
 
         LOG("volume %lu: underlying device removed without warning\n", vol->number);
 
-        /* Surprise removal: fail everything from now on, tear down asynchronously. The flag
-         * first, so that no request is refused as if the volume had just been closed (see
-         * dead_status in io.c). */
+        /* This is a surprise removal, so make all requests fail from now on, and do the teardown
+         * asynchronously. Set the flag first, as otherwise requests could be refused as if the
+         * volume had just been closed, see dead_status in io.c. */
         vol->devobj->Flags |= DO_VERIFY_VOLUME;
         InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
 
@@ -424,9 +426,9 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
  * Teardown
  * ------------------------------------------------------------------------ */
 
-// Dismounts whatever file system is mounted on the volume. On success *h holds a
-// handle that keeps the (now unmounted) volume locked until the device is deleted.
-// *stuck (optional): forced, but the file system is mounted still.
+// Dismounts any filesystem on the volume. On success, *h is a handle that keeps the unmounted
+// volume locked until the device is deleted. *stuck is optional, and is set if a forced dismount
+// has left the filesystem mounted.
 static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h, bool* stuck) {
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
@@ -439,8 +441,8 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h, bool* stuck) 
     if (stuck)
         *stuck = false;
 
-    // nothing mounted: make sure nothing can mount from now on. In one go: a file system that
-    // mounted in between would lose its volume without being dismounted.
+    // If nothing is mounted, make sure that nothing can be from now on. Do this in one step, as a
+    // filesystem getting mounted in between would lose its volume without being dismounted.
     IoAcquireVpbSpinLock(&irql);
     vpb = vol->devobj->Vpb;
     mounted = vpb && (vpb->Flags & VPB_MOUNTED);
@@ -488,7 +490,8 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h, bool* stuck) 
         }
     }
 
-    // The file system is gone; keep it from coming back while we tear down.
+    // The filesystem has been dismounted, so prevent it from being mounted again during the
+    // teardown.
     IoAcquireVpbSpinLock(&irql);
     vpb = vol->devobj->Vpb;
     if (vpb && !(vpb->Flags & VPB_MOUNTED))
@@ -500,12 +503,13 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h, bool* stuck) 
     return STATUS_SUCCESS;
 }
 
-/* Nothing mounts on the volume any more (or may again: the close didn't go ahead). What PnP
- * does to the volume of a device that is being removed; a file system that dismounts keeps it.
- * VPB_LOCKED alone leaves gaps: it can be set only once the dismount is over, and a mount that
- * follows a failed verification (IoVerifyVolume: the RAW file system takes any device) doesn't
- * look at it. A mount on a device that is deleted keeps it for good, and Windows crashes when
- * it shuts down (PopFlushVolumes finds the device in its list of volumes). */
+/* Prevents mounts on the volume, or allows them again if it's not being closed after all. PnP
+ * does the same to volumes on a device that's being removed, and dismounting doesn't clear it.
+ *
+ * VPB_LOCKED isn't enough for this. It can only be set once the dismount is over, and a mount
+ * following a failed verification doesn't check it (IoVerifyVolume, where RAW accepts any
+ * device). If something is mounted on a device when it's deleted, the device never goes away.
+ * Windows then crashes when shutting down, as PopFlushVolumes finds it in the list of volumes. */
 static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
     KIRQL irql;
 
@@ -519,13 +523,15 @@ static void forbid_mounts(PDEVICE_OBJECT devobj, bool forbid) {
     IoReleaseVpbSpinLock(irql);
 }
 
-/* Has exFAT and FAT forget the volume for good, with what they couldn't write to it.
- * To a file system, a volume whose medium has gone may come back: Windows' cache manager goes
- * on trying to write a file's last pages, once a second and for ever (exFAT tells it
- * STATUS_WRONG_VOLUME), and keeps the file, with it the device, and the driver can't unload.
- * A device that PnP removes is known not to come back; ours isn't one of PnP's. This also
- * finds volumes the file system has dismounted and only keeps for open files: after "fsutil
- * volume dismount" exFAT often keeps the old one, until its device is removed. */
+/* Makes exFAT and FAT give up on the volume, along with any data that they couldn't write.
+ *
+ * If a volume's medium is gone, filesystems assume that it might come back. The cache manager
+ * keeps trying to write a file's last pages once a second (exFAT returns STATUS_WRONG_VOLUME for
+ * these), and holds on to the file. This in turn keeps the device, and the driver can't be
+ * unloaded. For devices that are removed by PnP, filesystems know that they're not coming back,
+ * but ours isn't a PnP device. This also finds volumes that have already been dismounted, but
+ * which the filesystem has kept because of open files. exFAT often does this after "fsutil
+ * volume dismount", until the device is removed. */
 static void invalidate_fs(wl_volume* vol, HANDLE volume) {
     static const WCHAR* const names[] = { L"\\ExFat", L"\\Fat" };
     OBJECT_ATTRIBUTES oa;
@@ -540,7 +546,7 @@ static void invalidate_fs(wl_volume* vol, HANDLE volume) {
         Status = ZwCreateFile(&fs, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, NULL, 0,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
         if (!NT_SUCCESS(Status))
-            continue;       // not loaded
+            continue;       // the driver isn't loaded
 
         Status = ZwFsControlFile(fs, NULL, NULL, NULL, &iosb, FSCTL_INVALIDATE_VOLUMES, &volume, sizeof(volume), NULL, 0);
         if (!NT_SUCCESS(Status))
@@ -549,7 +555,8 @@ static void invalidate_fs(wl_volume* vol, HANDLE volume) {
     }
 }
 
-// A handle for invalidate_fs, or NULL: for the attributes only, a direct open, which doesn't reach (or mount) a file system.
+// Opens a handle for invalidate_fs, or returns NULL. This is a direct open for attributes only, so
+// that it doesn't involve or mount a filesystem.
 static HANDLE open_to_invalidate(wl_volume* vol) {
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
@@ -567,7 +574,7 @@ static HANDLE open_to_invalidate(wl_volume* vol) {
     return h;
 }
 
-// Whether the file system mounted on the device is one that invalidate_fs is for.
+// Whether the filesystem on the device is one that needs invalidate_fs.
 static bool is_fat_mounted(PDEVICE_OBJECT devobj) {
     static const WCHAR* const names[] = { L"\\FileSystem\\exfat", L"\\FileSystem\\fastfat" };
     PDRIVER_OBJECT driver = NULL;
@@ -594,13 +601,14 @@ static bool is_fat_mounted(PDEVICE_OBJECT devobj) {
     return found;
 }
 
-/* After a removal exFAT still has the files that were read: it lets go of them within some
- * seconds, but then doesn't look whether the volume can go too, before it mounts another one. So
- * it is told again half a second after it has let go of some, until nobody but us has the device
- * open. While a program has files open they don't go: 30 s at most. The volume is closed by then,
- * and the disk may be back already: only the device waits for this. */
+/* After a removal, exFAT holds on to files that have been read, and lets go of them within a few
+ * seconds. But it then only checks whether it can free the volume the next time it mounts
+ * another one. So whenever it has let go of some files, call it again half a second later, until
+ * nobody but us has the device open. If a program has files open these don't go away, so stop
+ * after 30 seconds. The volume has already been closed at this point and the disk might have
+ * been plugged back in, so it's only the device that has to wait. */
 static void invalidate_until_gone(wl_volume* vol, HANDLE volume) {
-    LONG told = vol->devobj->ReferenceCount;    // how many there were when it was told last
+    LONG told = vol->devobj->ReferenceCount;    // the reference count when we last called it
 
     for (int tries = 0; tries < 60 && vol->devobj->ReferenceCount > 1; tries++) {
         LONG before = vol->devobj->ReferenceCount;
@@ -617,10 +625,11 @@ static void invalidate_until_gone(wl_volume* vol, HANDLE volume) {
         LOG("volume %lu: the file system still has it: %ld reference(s)\n", vol->number, vol->devobj->ReferenceCount - 1);
 }
 
-/* The last thing before the device is deleted: nothing is mounted on it, unless the file
- * system won't let go, and nothing will be. The I/O manager mounts and verifies with the
- * DeviceLock held: waits out the one that does so now, and keeps others away until the device
- * is deleted (end_mounts_done). *h: the handle of the dismount. Returns whether it has the lock. */
+/* This is the last step before deleting the device. Afterwards nothing is mounted on it, unless
+ * the filesystem has refused to dismount, and nothing can be. The I/O manager holds the
+ * DeviceLock while mounting and verifying. By taking it, we wait for anybody doing so at the
+ * moment, and keep others out until the device has been deleted (end_mounts_done). *h is the
+ * handle from the dismount. Returns true if we've got the lock. */
 static bool end_mounts(wl_volume* vol, HANDLE* h) {
     PDEVICE_OBJECT devobj = vol->devobj;
 
@@ -630,7 +639,8 @@ static bool end_mounts(wl_volume* vol, HANDLE* h) {
         HANDLE again;
         KIRQL irql;
 
-        timeout.QuadPart = -10LL * 10000000;    // (it can't be held that long: nothing reaches the disk)
+        // nothing can legitimately hold it for this long, as there's no way to reach the disk
+        timeout.QuadPart = -10LL * 10000000;
         KeEnterCriticalRegion();
         locked = KeWaitForSingleObject(&devobj->DeviceLock, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS;
 
@@ -668,7 +678,7 @@ static void free_volume_resources(wl_volume* vol) {
     wl_work* w = InterlockedExchangePointer(&vol->work, NULL);
 
     if (w)
-        free_work(w);           // not needed (a work item in flight has taken it already)
+        free_work(w);           // we don't need it, and if it were in use it would no longer be here
 
     wl_stop_workers(vol);
 
@@ -696,9 +706,9 @@ static void free_volume_resources(wl_volume* vol) {
     }
 }
 
-/* A close that didn't go ahead (the volume is in use): it can be tried again. The device may
- * have been removed meanwhile, and its notification ignored because of that close: then the
- * volume is torn down after all. */
+/* Called if a close has failed because the volume is in use, so that it can be tried again. The
+ * device might have been removed in the meantime, with the notification being ignored because of
+ * the close. In that case, tear down the volume after all. */
 static void teardown_failed(wl_volume* vol) {
     InterlockedExchange(&vol->teardown_started, 0);
 
@@ -710,9 +720,9 @@ static void teardown_failed(wl_volume* vol) {
     }
 }
 
-/* Closes a volume. force: dismount even with open files. device_gone: the
- * underlying device has disappeared. in_pnp_callback: called from our own PnP
- * notification callback, which can't unregister itself. */
+/* Closes a volume. force means to dismount even if there are open files. device_gone means that
+ * the lower device no longer exists. in_pnp_callback means that we've been called by our own PnP
+ * notification callback, and so can't unregister it. */
 NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_callback) {
     PDEVICE_OBJECT devobj = vol->devobj;
     HANDLE dismount_handle = NULL, volume;
@@ -725,12 +735,12 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     fat = is_fat_mounted(vol->devobj);
 
-    // a failed close may be followed at once by another that succeeds: vol must outlive ours
+    // if this fails, another close could succeed straight after, so make sure that vol stays valid
     ObReferenceObject(devobj);
 
-    /* A program using the raw volume (no file system in between to refuse the lock) would
-     * lose it mid-write: like open files, that keeps a close without --force, and a safe
-     * removal, from going ahead. */
+    /* If a program is using the raw volume, there's no filesystem to refuse the lock, and it
+     * would lose the volume in the middle of writing. So treat this like open files, which
+     * prevent a safe removal and a close without --force. */
     if (!force && !device_gone && vol->data_opens > 0) {
         LOG("volume %lu: in use: %ld handle(s) open on the raw volume\n", vol->number, vol->data_opens);
         teardown_failed(vol);
@@ -740,15 +750,17 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     LOG("volume %lu: closing (force %u, device gone %u)\n", vol->number, force, device_gone);
 
-    /* The file system announces the lock and dismount to whoever registered for notifications
-     * on its handles, through our target device (the underlying PDO). While a PnP event on
-     * that PDO is being processed (we're in its callback, or it's gone), a synchronous
-     * notification to it could wait for that very event: from now on, have none. */
+    /* When locking and dismounting, the filesystem notifies everybody who has registered for
+     * this on its handles. It does so using our target device, i.e. the lower PDO. If a PnP
+     * event for that PDO is being processed, because we're in its callback or it's gone, a
+     * synchronous notification could end up waiting for that event. So don't return a target
+     * device from now on. */
     if (in_pnp_callback || device_gone)
         InterlockedExchange(&vol->no_target_relation, 1);
 
     if (device_gone) {
-        // like a removed medium: the file system verifies, fails and lets go (see dead_status)
+        // As for a removed medium, the filesystem verifies the volume, fails and lets go of it, see
+        // dead_status.
         devobj->Flags |= DO_VERIFY_VOLUME;
         InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
     } else
@@ -757,10 +769,10 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     forbid_mounts(devobj, true);
     Status = dismount_fs(vol, force, &dismount_handle, &stuck);
     if (NT_SUCCESS(Status) && stuck && !device_gone) {
-        /* The file system couldn't write what a dismount has to (the disk was pulled out
-         * during the close, say) and is mounted still. It would keep the deleted device, and
-         * the driver could never unload: take the way of a removed medium, which lets go
-         * without writing. */
+        /* The filesystem couldn't write what it needs to for a dismount, for instance because
+         * the disk was pulled out during the close, and it's still mounted. It would hold on to
+         * the deleted device, and the driver could never be unloaded. So treat this as a removed
+         * medium instead, in which case it lets go without writing anything. */
         LOG("volume %lu: still mounted: closing as after a removal\n", vol->number);
         if (dismount_handle)
             ZwClose(dismount_handle);
@@ -772,7 +784,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
         Status = dismount_fs(vol, true, &dismount_handle, NULL);
     }
     if (!NT_SUCCESS(Status)) {
-        // still in use: back to normal service
+        // the volume is still in use, so carry on as normal
         forbid_mounts(devobj, false);
         if (!device_gone)
             InterlockedExchange(&vol->no_target_relation, 0);
@@ -782,10 +794,10 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
         return Status;
     }
 
-    // from here on, every request fails
+    // all requests fail from here on
     InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
 
-    // a drive letter left behind would point at nothing: retry while memory is short
+    // A leftover drive letter wouldn't refer to anything, so if memory is low, keep trying.
     for (int tries = 0; ; tries++) {
         Status = mountmgr_delete_points(vol);
         if (NT_SUCCESS(Status) || Status != STATUS_INSUFFICIENT_RESOURCES || tries == 39)
@@ -808,19 +820,20 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     locked = end_mounts(vol, &dismount_handle);
 
-    /* The file system has verified the volume by now (dismount_fs opens it). Once the device is
-     * deleted nobody can open it to do so any more, and what is left of the file system's cache
-     * would be retried for as long as the flag is set. */
+    /* The filesystem has already verified the volume, as dismount_fs opens it. Once the device
+     * is deleted nobody can open it to do so again, and for as long as the flag is set the cache
+     * manager would keep retrying anything left in the cache. */
     devobj->Flags &= ~DO_VERIFY_VOLUME;
 
-    // new opens fail with STATUS_NO_SUCH_DEVICE once the device is delete-pending
+    // once the device is marked for deletion, opening it returns STATUS_NO_SUCH_DEVICE
     IoDeleteDevice(devobj);
     end_mounts_done(devobj, locked);
 
     if (dismount_handle)
         ZwClose(dismount_handle);
 
-    // flush the lower device: dismount already did, but be sure before we let go
+    // Flush the lower device. Dismounting has already done this, but make sure of it before letting
+    // go.
     if (!device_gone && !vol->readonly)
         lower_flush(vol);
 
@@ -835,7 +848,7 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
 
     if (notify) {
         if (in_pnp_callback) {
-            // the callback can't unregister itself; vol stays alive until the work item ran
+            // the callback can't unregister itself, and vol stays valid until the work item has run
             if (!queue_work(vol, false, true, notify))
                 LOG("volume %lu: couldn't queue unregistration\n", vol->number);
         } else
@@ -856,7 +869,8 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     return STATUS_SUCCESS;
 }
 
-// The number of open volumes, read under the list lock (opens insert under it).
+// Returns the number of open volumes. This uses the lock for the list, which is also held when
+// adding one.
 ULONG wl_count_volumes(void) {
     ULONG n;
 
@@ -901,7 +915,7 @@ void wl_close_all(bool force) {
             break;
     }
 
-    // wait for teardowns started elsewhere (PnP work items)
+    // Wait for teardowns started by others, i.e. PnP work items.
     for (int i = 0; i < 300; i++) {
         bool empty;
 
@@ -958,7 +972,7 @@ static int hexval(char c) {
     return -1;
 }
 
-// LUKS headers keep the UUID as text: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+// LUKS headers contain the UUID as text: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 static bool parse_uuid(const uint8_t* s, uint8_t* uuid) {
     unsigned int i, j = 0;
 
@@ -1029,7 +1043,7 @@ end:
     return Status;
 }
 
-// A detached header: the device must not hold anything but ciphertext (see luks_foreign.h)
+// With a detached header, the device has to contain nothing but ciphertext, see luks_foreign.h.
 static NTSTATUS check_not_foreign(wl_volume* vol) {
     ULONG len = LUKS_FOREIGN_PROBE_BYTES;
     const char* what;
@@ -1063,15 +1077,16 @@ static ULONG64 now_ms(void) {
     return KeQueryInterruptTime() / 10000;
 }
 
-/* The lower device wants its medium verified (STATUS_VERIFY_REQUIRED). Windows' disk driver
- * says so of a removable disk, a USB stick say, whenever something went wrong that a change of
- * the medium could explain: a request that timed out and the reset of the device after it are
- * enough. So is the medium still the one the volume was opened on? If it is, its LUKS header
- * is there, and the requests that were refused are sent again (io.c). What the file systems do
- * for a volume of theirs, but this one is ours.
+/* The lower device wants us to verify its medium (STATUS_VERIFY_REQUIRED). For removable disks
+ * such as USB sticks, the Windows disk driver does this whenever there's a problem that could be
+ * explained by a change of medium. It's enough for a request to time out, and the device to be
+ * reset after that. So check whether it's still the medium on which the volume was opened. If
+ * the LUKS header is still there, the requests that were refused are sent again, see io.c.
+ * Filesystems do the same for their own volumes, but this one belongs to us.
  *
- * A container with a detached header can't be told from another. Called by a worker, at
- * PASSIVE_LEVEL; a request in flight keeps the volume from being freed. */
+ * If the container has a detached header, we have no way of telling its device from another one.
+ * Called by a worker at PASSIVE_LEVEL. There's a request in progress, which prevents the volume
+ * from being freed. */
 bool wl_same_medium(wl_volume* vol) {
     NTSTATUS Status = STATUS_UNSUCCESSFUL;
     ULONG64 now = now_ms();
@@ -1080,7 +1095,7 @@ bool wl_same_medium(wl_volume* vol) {
     if (vol->detached_header)
         return false;
 
-    // a device that wants it again and again doesn't get anywhere
+    // give up if a device keeps asking for this
     vol->verify_burst = now - vol->verify_time > 1000 ? 1 : vol->verify_burst + 1;
     vol->verify_time = now;
     if (vol->verify_burst > 100) {
@@ -1088,7 +1103,7 @@ bool wl_same_medium(wl_volume* vol) {
         return false;
     }
 
-    /* after a reset the device may need a moment; one that is being removed says so */
+    /* After a reset the device might need some time. If it's being removed, we get told. */
     for (int tries = 0; tries < 12 && !vol->device_gone; tries++) {
         Status = check_header(vol, vol->header_offset);
         if (NT_SUCCESS(Status) || Status == STATUS_UNRECOGNIZED_VOLUME || Status == STATUS_NO_SUCH_DEVICE ||
@@ -1100,9 +1115,10 @@ bool wl_same_medium(wl_volume* vol) {
     if (!NT_SUCCESS(Status) || vol->device_gone)
         return false;
 
-    /* It is. The device that insists on it (DO_VERIFY_VOLUME) is told, as a file system does
-     * that has verified its volume: usually the one the name opened, on which RAW is mounted
-     * (lock_lower). Otherwise the one that refused a request. */
+    /* It's the same medium, so clear the flag on the device that asked for this
+     * (DO_VERIFY_VOLUME), as a filesystem does after verifying its volume. This is usually the
+     * one that we opened by name, with RAW mounted on it (lock_lower). Otherwise it's the one
+     * that refused a request. */
     vol->lower_base->Flags &= ~DO_VERIFY_VOLUME;
     dev = InterlockedExchangePointer((PVOID*)&vol->verify_dev, NULL);
     if (dev)
@@ -1179,9 +1195,10 @@ static void query_lower(wl_volume* vol) {
     }
 }
 
-/* Containers on USB and removable disks are only opened if the administrator chose so when
- * installing ("winluks install --allow-removable"): pulling a disk out from under a mounted
- * file system loses what wasn't written yet, and is where Windows itself is at its weakest. */
+/* Containers on USB and removable disks can only be opened if the administrator has allowed this
+ * during installation ("winluks install --allow-removable"). If a disk is pulled out while a
+ * filesystem is mounted, anything not yet written is lost, and Windows itself doesn't handle
+ * this well. */
 static bool removable_allowed(void) {
     ULONG v = 0;
 
@@ -1189,13 +1206,14 @@ static bool removable_allowed(void) {
                          L"" WINLUKS_ALLOW_REMOVABLE, &v) && v != 0;
 }
 
-/* Makes the underlying device ours alone with an exclusive (share-nothing) open. That
- * mounts RAW on it, so every other open that could read or write data fails with a
- * sharing violation, and a format or "diskpart clean" can't lock it.
+/* Gets exclusive access to the lower device, by opening it without sharing. This causes RAW to
+ * be mounted on it. Any other open for reading or writing data then fails with a sharing
+ * violation, and neither a format nor "diskpart clean" can lock it.
  *
- * Not FSCTL_LOCK_VOLUME: when a locked RAW handle is closed, RAW reports the unlock with
- * a synchronous IoReportTargetDeviceChange, which deadlocks if the close happens during
- * PnP query-remove processing (safe removal of the disk). */
+ * We don't use FSCTL_LOCK_VOLUME for this. When a locked RAW handle is closed, RAW calls
+ * IoReportTargetDeviceChange synchronously to report that the volume has been unlocked. If that
+ * happens while PnP is processing a query-remove, i.e. during safe removal of the disk, this
+ * causes a deadlock. */
 static NTSTATUS lock_lower(wl_volume* vol) {
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
@@ -1215,7 +1233,8 @@ static NTSTATUS lock_lower(wl_volume* vol) {
             continue;
         }
 
-        // someone else has it open (the shell, an indexer, a previous user of the disk): wait a bit
+        // Somebody else has it open, such as the shell, an indexer or a previous user of the disk,
+        // so wait for a bit.
         if (Status != STATUS_SHARING_VIOLATION)
             break;
 
@@ -1227,9 +1246,9 @@ static NTSTATUS lock_lower(wl_volume* vol) {
         return Status == STATUS_SHARING_VIOLATION ? STATUS_DEVICE_BUSY : Status;
     }
 
-    /* The lock is taken by name, the I/O goes to the device the name resolved to when the
-     * volume was created: both must be the same device, or a name rebound in between
-     * (hot-plug, renumbering) would lock one disk and write to another. */
+    /* We lock the device by name, but send I/O to the device that the name referred to when the
+     * volume was created. Check that these are the same. If disks were plugged in or renumbered
+     * in between, we could otherwise lock one disk and write to another. */
     {
         PFILE_OBJECT lfo;
 
@@ -1285,7 +1304,7 @@ static void format_devname(ULONG number, WCHAR* buf, PUNICODE_STRING us) {
  * Open
  * ------------------------------------------------------------------------ */
 
-// everything user mode told us
+// Checks everything that was passed in from user mode.
 static NTSTATUS check_request(const winluks_open_request* req) {
     bool known_mode = req->mode == WINLUKS_MODE_XTS_PLAIN64 || req->mode == WINLUKS_MODE_CBC_ESSIV_SHA256 ||
                       req->mode == WINLUKS_MODE_CBC_PLAIN64;
@@ -1326,7 +1345,7 @@ static NTSTATUS copy_path(const winluks_open_request* req, PUNICODE_STRING path)
     return STATUS_SUCCESS;
 }
 
-// the list's lock is held
+// Called with the lock for the list held.
 static bool is_open_already(PDEVICE_OBJECT lower) {
     for (LIST_ENTRY* le = wl.volumes.Flink; le != &wl.volumes; le = le->Flink)
         if (CONTAINING_RECORD(le, wl_volume, list_entry)->lower_base == lower)
@@ -1335,8 +1354,10 @@ static bool is_open_already(PDEVICE_OBJECT lower) {
     return false;
 }
 
-// Whether it's a device that a volume may be put on. (That it isn't open is found again under the lock that inserts;
-// here it spares the caller the seconds lock_lower waits for our own exclusive handle.)
+// Checks whether this is a device that we can put a volume on. Whether it's already open is checked
+// again later, while holding the lock used for adding it. Checking here as well means that the
+// caller doesn't have to wait for several seconds while lock_lower tries to get past our own
+// exclusive handle.
 static NTSTATUS check_lower(PFILE_OBJECT fo) {
     bool open;
 
@@ -1352,7 +1373,8 @@ static NTSTATUS check_lower(PFILE_OBJECT fo) {
     return open ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
-// The volume's device, with what the request says about it. It takes over the path and the file object.
+// Creates the volume's device and fills it in from the request. This takes ownership of the path
+// and the file object.
 static NTSTATUS create_volume(const winluks_open_request* req, UNICODE_STRING* path, PFILE_OBJECT* fo,
                               PDEVICE_OBJECT lower_dev, wl_volume** created) {
     ULONG number = (ULONG)InterlockedIncrement(&wl.next_number);
@@ -1364,11 +1386,11 @@ static NTSTATUS create_volume(const winluks_open_request* req, UNICODE_STRING* p
 
     format_devname(number, devname_buf, &devname);
 
-    /* No FILE_DEVICE_SECURE_OPEN (like Windows' own volumes): with it, the I/O manager checks
-     * the device's ACL on every file open through the mounted file system as well, so standard
-     * users couldn't write their files. The device ACL (wl_set_device_sd) then governs direct
-     * opens of the volume, and named opens that reach us instead of a file system are refused
-     * in wl_volume_dispatch. */
+    /* Don't use FILE_DEVICE_SECURE_OPEN, and neither does Windows for its own volumes. It would
+     * make the I/O manager check the device's ACL whenever a file is opened on the mounted
+     * filesystem, so standard users couldn't write to their files. The device's ACL
+     * (wl_set_device_sd) only applies when opening the volume directly. If an open with a name
+     * reaches us instead of a filesystem, wl_volume_dispatch refuses it. */
     Status = IoCreateDevice(wl.drvobj, sizeof(wl_volume), &devname, FILE_DEVICE_DISK,
                             (req->flags & WINLUKS_OPEN_READONLY) ? FILE_READ_ONLY_DEVICE : 0, false, &devobj);
     if (!NT_SUCCESS(Status)) {
@@ -1413,7 +1435,7 @@ static NTSTATUS create_volume(const winluks_open_request* req, UNICODE_STRING* p
     return STATUS_SUCCESS;
 }
 
-// what the disk is like
+// Finds out about the properties of the disk.
 static NTSTATUS look_at_lower(wl_volume* vol) {
     GET_LENGTH_INFORMATION gli;
     ULONG_PTR ret;
@@ -1437,10 +1459,10 @@ static NTSTATUS look_at_lower(wl_volume* vol) {
     return STATUS_SUCCESS;
 }
 
-// the volume's sectors, and which part of the disk it is
+// Works out the volume's sector size, and which part of the disk it uses.
 static NTSTATUS lay_out(wl_volume* vol, const winluks_open_request* req) {
-    // the file system never sends us less than one encryption sector, so there is
-    // never a read-modify-write cycle
+    // the filesystem never sends anything smaller than an encryption sector, so there's no need for
+    // read-modify-write
     ULONG lsec = max(vol->enc_sector_size, vol->lower_sector_size);
     uint64_t room;
 
@@ -1474,8 +1496,9 @@ static NTSTATUS lay_out(wl_volume* vol, const winluks_open_request* req) {
     return vol->length ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
-/* Exclusive first, then the identity checks through the device we will write to: what is
- * checked can't change before the volume exists. */
+/* Get exclusive access first, and then check the device's identity through the same device that
+ * we're going to write to. This way nothing can change between the checks and the volume being
+ * created. */
 static NTSTATUS claim_lower(wl_volume* vol, const winluks_open_request* req) {
     if (!(req->flags & WINLUKS_OPEN_NO_LOCK)) {
         NTSTATUS Status = lock_lower(vol);
@@ -1487,7 +1510,7 @@ static NTSTATUS claim_lower(wl_volume* vol, const winluks_open_request* req) {
     return vol->detached_header ? check_not_foreign(vol) : check_header(vol, vol->header_offset);
 }
 
-// the AES-NI and the software paths must agree on this key, too
+// Checks that AES-NI and the software cipher produce the same result with this key.
 static bool hardware_agrees(wl_volume* vol) {
     uint8_t* t = ExAllocatePoolWithTag(NonPagedPoolNx, 3 * 4096, WL_TAG);
     bool same;
@@ -1500,7 +1523,7 @@ static bool hardware_agrees(wl_volume* vol) {
 
     wl_crypt(vol, true, 1234 << 9, t, t + 8192, 4096);
 
-    // wl_crypt adds iv_tweak; compare against the software result with the same IV
+    // wl_crypt adds iv_tweak, so use the same IV for the software cipher
     wl_crypt_iv(vol, true, 1234 + vol->iv_tweak, t, t + 4096, 4096, false);
 
     same = RtlCompareMemory(t + 4096, t + 8192, 4096) == 4096;
@@ -1522,7 +1545,7 @@ static NTSTATUS set_up_crypto(wl_volume* vol, const winluks_open_request* req) {
     if (!vol->work || !vol->crypto)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    // no interrupts during the key schedule either, for the reason wl_crypt_iv gives
+    // disable interrupts for the key schedule as well, see wl_crypt_iv
     on = wl_stop_interrupts();
     r = luks_crypto_init(vol->crypto, LUKS_CIPHER_AES, req->mode, req->sector_size, req->key, req->key_len);
     wl_allow_interrupts(on);
@@ -1536,7 +1559,7 @@ static NTSTATUS set_up_crypto(wl_volume* vol, const winluks_open_request* req) {
     return STATUS_SUCCESS;
 }
 
-// everything before others can see the volume
+// Does everything that's needed before the volume becomes visible to others.
 static NTSTATUS prepare_volume(wl_volume* vol, const winluks_open_request* req) {
     PDEVICE_OBJECT devobj = vol->devobj;
     NTSTATUS Status;
@@ -1569,8 +1592,8 @@ static NTSTATUS prepare_volume(wl_volume* vol, const winluks_open_request* req) 
     return wl_start_workers(vol);
 }
 
-// Whether the volume may join those in the list, whose lock is held. The same container twice (or two clones with one
-// UUID) would confuse the mount manager.
+// Checks whether the volume can be added to the list, whose lock is held. The mount manager would
+// get confused if the same container were open twice, or two clones with the same UUID.
 static NTSTATUS check_joining(const wl_volume* vol) {
     if (is_open_already(vol->lower_base))
         return STATUS_DEVICE_BUSY;
@@ -1582,15 +1605,17 @@ static NTSTATUS check_joining(const wl_volume* vol) {
     if (wl.shutting_down)
         return STATUS_SYSTEM_SHUTDOWN;
 
-    // power.c sets leaving_s0 before it looks at the list: one of us sees the other
+    // power.c sets leaving_s0 before looking at the list, so one of us always notices the other
     if (InterlockedCompareExchange(&wl.leaving_s0, 0, 0))
         return STATUS_POWER_STATE_INVALID;
 
     return STATUS_SUCCESS;
 }
 
-/* After this a close, a power transition or a removal can find the volume. Its teardown waits until the open is done
- * with it (the rundown), and the object outlives a teardown of our own (the reference). */
+/* Adds the volume to the list. After this it can be found when closing volumes, for power
+ * transitions and for removals. A teardown waits until we've finished opening it, because of the
+ * rundown reference. The reference to the device object keeps that valid, in case we do a
+ * teardown ourselves. */
 static NTSTATUS join_list(wl_volume* vol) {
     NTSTATUS Status;
 
@@ -1613,9 +1638,10 @@ static NTSTATUS join_list(wl_volume* vol) {
     return Status;
 }
 
-/* An open either works fully or not at all: without the PnP notification removing the disk
- * wouldn't be handled; without the mount manager knowing the volume it would have no drive
- * letter or volume name. Both can fail for want of memory: the open is undone then. */
+/* Registers for PnP notifications and with the mount manager. Without the former we couldn't
+ * handle the disk being removed, and without the latter the volume would have neither a drive
+ * letter nor a volume name. As either can fail if there isn't enough memory, the caller undoes
+ * the open in that case. */
 static NTSTATUS announce_volume(wl_volume* vol) {
     NTSTATUS Status;
 
@@ -1650,7 +1676,8 @@ static void log_opened(const wl_volume* vol) {
         vol->hw_aes ? ", AES-NI" : "");
 }
 
-// The volume is in the list. After an error it's gone.
+// Completes opening a volume that has been added to the list. If there's an error, the volume no
+// longer exists.
 static NTSTATUS finish_open(wl_volume* vol, winluks_open_reply* reply) {
     PDEVICE_OBJECT devobj = vol->devobj;
     NTSTATUS Status, undone;
@@ -1671,7 +1698,8 @@ static NTSTATUS finish_open(wl_volume* vol, winluks_open_reply* reply) {
     ExReleaseRundownProtection(&vol->rundown);
 
     if (!NT_SUCCESS(Status)) {
-        // nothing is mounted yet, so a forced teardown doesn't fail; vol is gone afterwards
+        // nothing is mounted yet, so a forced teardown can't fail, and vol is no longer valid after
+        // this
         undone = wl_teardown(vol, true, false, false);
         if (!NT_SUCCESS(undone))
             LOG("undoing the open: %08lx\n", undone);
@@ -1693,11 +1721,11 @@ static NTSTATUS open_volume(const winluks_open_request* req, winluks_open_reply*
     if (!NT_SUCCESS(Status))
         return Status;
 
-    /* Not while Windows can hibernate (fast startup, whose "shut down" hibernates the kernel,
-     * needs that too): the volume would stay mounted, and its key would be written to the
-     * hibernation file. Nothing overrides this; that volumes are closed before a hibernation
-     * (power.c) is for one that is turned on while they're open. And no opens while the system is on
-     * its way out of S0 (power.c closes everything then). */
+    /* Don't open volumes if Windows can hibernate, which is also needed for fast startup, where
+     * shutting down hibernates the kernel. The volume would stay mounted, and its key would be
+     * written to the hibernation file. There's no way to override this. power.c closes volumes
+     * before hibernating, but that's for the case where hibernation is enabled while they're
+     * open. Also refuse this while the system is leaving S0, as power.c is closing everything. */
     if (InterlockedCompareExchange(&wl.leaving_s0, 0, 0) || wl_hibernation_possible())
         return STATUS_POWER_STATE_INVALID;
 
@@ -1709,7 +1737,7 @@ static NTSTATUS open_volume(const winluks_open_request* req, winluks_open_reply*
     if (!NT_SUCCESS(Status))
         return Status;
 
-    // direct device open: no file system gets mounted for this one
+    // open the device directly, so that no filesystem gets mounted for this
     Status = IoGetDeviceObjectPointer(&path, FILE_READ_ATTRIBUTES, &fo, &lower_dev);
     if (NT_SUCCESS(Status)) {
         Status = check_lower(fo);
@@ -1718,7 +1746,7 @@ static NTSTATUS open_volume(const winluks_open_request* req, winluks_open_reply*
     } else
         LOG("IoGetDeviceObjectPointer(%wZ) returned %08lx\n", &path, Status);
 
-    // (what the volume hasn't taken over)
+    // anything that the volume hasn't taken ownership of
     if (fo)
         ObDereferenceObject(fo);
 
@@ -1756,7 +1784,7 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
         return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
     }
 
-    // copy the request (it holds the key) out of the system buffer and wipe that
+    // The request contains the key, so copy it and then wipe the system buffer.
     req = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(winluks_open_request), WL_TAG);
     if (req)
         RtlCopyMemory(req, buf, sizeof(winluks_open_request));
@@ -1771,7 +1799,7 @@ NTSTATUS wl_ioctl_open(PIRP Irp) {
     RtlSecureZeroMemory(req, sizeof(winluks_open_request));
     ExFreePoolWithTag(req, WL_TAG);
 
-    // the key schedule and the AES-NI check ran on this (the caller's) stack
+    // the key schedule and the AES-NI check used this stack, which belongs to the caller
     luks_burn_stack();
 
     return wl_complete(Irp, Status, NT_SUCCESS(Status) ? sizeof(winluks_open_reply) : 0);

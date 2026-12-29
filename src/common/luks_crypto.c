@@ -1,15 +1,14 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Self-contained AES sector cipher engine shared by winluks.sys and the
- * user-mode LUKS library.
+/* AES encryption of sectors, used by winluks.sys and the user mode LUKS library. This doesn't
+ * depend on anything else.
  *
- * The portable path is constant-time: the S-box is evaluated with the
- * Boyar-Peralta boolean circuit on bit-sliced state (sbox_circuit, taken from
- * BearSSL under the MIT licence: see the notice there), and MixColumns uses
- * branch-free arithmetic, so there are no secret-dependent
- * table lookups or branches. On x86/x64 CPUs with AES-NI, an accelerated path
- * using compiler intrinsics is used when the caller allows it. */
+ * The portable version takes constant time, with no table lookups or branches that depend on
+ * secrets. For the S-box it uses the Boyar-Peralta boolean circuit on a bit-sliced state.
+ * sbox_circuit was taken from BearSSL under the MIT licence, see the notice there. MixColumns
+ * uses arithmetic without branches. On x86 and x64 CPUs with AES-NI there's a faster version
+ * using compiler intrinsics, if the caller allows it. */
 
 #include "luks_crypto.h"
 #include <string.h>
@@ -70,7 +69,8 @@ void luks_crypto_detect_cpu(void) {
         vaes = (c & (1u << 9)) != 0;
     }
 #endif
-    // 256-bit AES rounds (VAES), if the OS saves the YMM registers (XCR0: SSE and AVX state)
+    // VAES does AES rounds on 256 bits. This also needs the OS to save the YMM registers (SSE and
+    // AVX state in XCR0).
     have_vaes = have_aesni && osxsave && avx2 && vaes && (_xgetbv(0) & 6) == 6;
 #endif
 }
@@ -104,10 +104,10 @@ void luks_secure_zero(void* p, size_t len) {
     }
 }
 
-/* The compiler keeps copies of round keys and key schedule words where no code can name
- * them: register spills on the stack and the XMM registers (which a context switch saves).
- * Callers zero the stack below their own frame with luks_burn_stack() once they're done
- * with a key, and luks_clear_xmm() clears the registers after AES-NI. */
+/* The compiler leaves copies of round keys and the key schedule in places that the code can't
+ * refer to, i.e. values spilled to the stack, and the XMM registers, which get saved by a
+ * context switch. Once callers are done with a key, they overwrite the stack below their own
+ * frame using luks_burn_stack(). luks_clear_xmm() clears the registers after using AES-NI. */
 #if defined(__GNUC__)
 __attribute__((noinline))
 #elif defined(_MSC_VER)
@@ -121,9 +121,10 @@ void luks_burn_stack(void) {
 
 void luks_clear_xmm(void) {
 #if defined(__GNUC__) && defined(_WIN32) && defined(__x86_64__)
-    /* XMM6-15 are callee-saved in the Windows ABI: the AES functions restore their callers'
-     * values on return, which leaves no key in them. Naming them here would only make this
-     * function's prologue store them (round keys, at that point) on the stack. */
+    /* XMM6-15 are callee-saved in the Windows ABI. The AES functions restore their callers'
+     * values before returning, so there's no key left in them. If we listed them here, this
+     * function's prologue would store them on the stack, and at that point they could contain
+     * round keys. */
     __asm__ __volatile__("pxor %%xmm0, %%xmm0\n\tpxor %%xmm1, %%xmm1\n\tpxor %%xmm2, %%xmm2\n\t"
                          "pxor %%xmm3, %%xmm3\n\tpxor %%xmm4, %%xmm4\n\tpxor %%xmm5, %%xmm5"
                          ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5");
@@ -138,7 +139,7 @@ void luks_clear_xmm(void) {
 }
 
 /* ------------------------------------------------------------------------
- * Constant-time portable AES
+ * Portable AES in constant time
  * ------------------------------------------------------------------------ */
 
 /* Boyar-Peralta S-box circuit ("A new combinational logic minimization
@@ -329,7 +330,8 @@ static void sbox_circuit(uint64_t* q) {
     q[0] = s7;
 }
 
-// 8x8 bit transpose inside each word: afterwards byte i of w[k] holds bit i of each byte of w[k]
+// Transposes the 8x8 bits in each word. Afterwards byte i of w[k] contains bit i of each byte of
+// the original w[k].
 static void bit_transpose_words(uint64_t* w) {
     unsigned int k;
     uint64_t t;
@@ -348,7 +350,7 @@ static void bit_transpose_words(uint64_t* w) {
     }
 }
 
-// 8x8 byte transpose across the 8 words
+// Transposes the 8x8 bytes of the 8 words.
 static void byte_transpose_words(uint64_t* w) {
     unsigned int k;
 
@@ -381,8 +383,8 @@ static void byte_transpose_words(uint64_t* w) {
     }
 }
 
-// Inverse affine transform of the AES S-box, in bit-plane form:
-// b = rotl(s,1) ^ rotl(s,3) ^ rotl(s,6) ^ 0x05
+// Inverse affine transform of the AES S-box in bit planes: b = rotl(s,1) ^ rotl(s,3) ^ rotl(s,6) ^
+// 0x05
 static void inv_affine_planes(uint64_t* q) {
     uint64_t r[8];
     unsigned int i;
@@ -399,7 +401,7 @@ static void inv_affine_planes(uint64_t* q) {
     }
 }
 
-// Applies the AES S-box (or its inverse) to len (<= 64) bytes in place.
+// Applies the AES S-box or its inverse to up to 64 bytes in place.
 static void sub_bytes_ct(uint8_t* buf, size_t len, bool inverse) {
     uint64_t w[8];
     unsigned int i;
@@ -407,7 +409,7 @@ static void sub_bytes_ct(uint8_t* buf, size_t len, bool inverse) {
     memset(w, 0, sizeof(w));
     memcpy(w, buf, len);
 
-    // to bit-plane form: w[i] holds bit i of each of the 64 bytes
+    // convert to bit planes, after which w[i] contains bit i of each of the 64 bytes
     bit_transpose_words(w);
     byte_transpose_words(w);
 
@@ -419,7 +421,7 @@ static void sub_bytes_ct(uint8_t* buf, size_t len, bool inverse) {
     if (inverse)
         inv_affine_planes(w);
 
-    // back to byte form (inverse order, as the two transposes don't commute)
+    // convert back to bytes, in the opposite order as the two transposes don't commute
     byte_transpose_words(w);
     bit_transpose_words(w);
 
@@ -443,7 +445,7 @@ static void shift_rows(uint8_t* s) {
     // row 2: rotate left by 2
     t = s[2]; s[2] = s[10]; s[10] = t;
     t = s[6]; s[6] = s[14]; s[14] = t;
-    // row 3: rotate left by 3 (= right by 1)
+    // row 3: rotate left by 3, i.e. right by 1
     t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
 }
 
@@ -496,7 +498,7 @@ static __inline void xor16(uint8_t* dst, const uint8_t* a, const uint8_t* b) {
     }
 }
 
-// Encrypts n (1..4) blocks held contiguously in st, in place.
+// Encrypts 1 to 4 consecutive blocks in place.
 static void aes_ct_encrypt4(const uint8_t* rk, unsigned int nr, uint8_t* st, unsigned int n) {
     unsigned int r, b;
 
@@ -522,7 +524,7 @@ static void aes_ct_encrypt4(const uint8_t* rk, unsigned int nr, uint8_t* st, uns
     }
 }
 
-// Decrypts n (1..4) blocks in place, using the encryption key schedule.
+// Decrypts 1 to 4 blocks in place, using the key schedule for encryption.
 static void aes_ct_decrypt4(const uint8_t* rk, unsigned int nr, uint8_t* st, unsigned int n) {
     unsigned int r, b;
 
@@ -600,7 +602,7 @@ unsigned int luks_aes_expand_key(uint8_t* enc_rk, const uint8_t* key, unsigned i
     return nr;
 }
 
-// Round keys for the AES-NI equivalent inverse cipher.
+// Creates the round keys for the equivalent inverse cipher, as used by AES-NI.
 void luks_aes_make_dec_key(uint8_t* dec_rk, const uint8_t* enc_rk, unsigned int rounds) {
     unsigned int i;
 
@@ -725,7 +727,7 @@ static void aesni_decrypt_blocks(const uint8_t* drk, unsigned int nr, const uint
     luks_clear_xmm();
 }
 
-// Multiplies the XTS tweak by x in GF(2^128) (little-endian convention).
+// Multiplies the XTS tweak by x in GF(2^128), in little-endian.
 LUKS_AESNI_FN
 static __inline __m128i aesni_xts_mul2(__m128i t, __m128i mask) {
     __m128i carry = _mm_srai_epi32(t, 31);
@@ -747,9 +749,9 @@ static __inline __m128i aesni_encrypt_one(const uint8_t* rk, unsigned int nr, __
     return _mm_aesenclast_si128(b, _mm_loadu_si128((const __m128i*)(rk + (nr * 16))));
 }
 
-// Processes len bytes (a multiple of ctx->sector_size) with 8-way pipelined AES-NI XTS.
-// Round keys are read directly from ctx (never copied to the stack); XMM0-15 and tweaks
-// are wiped once at exit rather than per sector.
+// Encrypts or decrypts len bytes using AES-NI for XTS, 8 blocks at a time. len has to be a multiple
+// of ctx->sector_size. The round keys are read directly from ctx and never copied to the stack.
+// XMM0-15 and the tweaks are wiped once at the end, rather than for every sector.
 LUKS_AESNI_FN
 static void aesni_xts_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t start_iv,
                               const uint8_t* in, uint8_t* out, size_t len) {
@@ -887,20 +889,23 @@ static __inline __m256i vaes_xts_mul2(__m256i t, __m256i mask) {
     return _mm256_xor_si256(_mm256_slli_epi32(t, 1), carry);
 }
 
-/* The tweaks times x^16 (the 16 blocks later), each 128-bit lane on its own: shifted left
- * by 16 bits, the 16 bits shifted out of the top folded back in times 0x87 (x^7+x^2+x+1:
- * three shifts, no carry-less multiply) and those out of the low half carried up. */
+/* Multiplies the tweaks by x^16, i.e. moves them on by 16 blocks. Each 128-bit lane is separate.
+ * We shift it left by 16 bits and carry the bits from the lower half to the upper half. The 16
+ * bits shifted out at the top are multiplied by 0x87 (x^7+x^2+x+1) and added at the bottom. This
+ * only takes three shifts, without a carry-less multiplication. */
 LUKS_VAES_FN
 static __inline __m256i vaes_xts_mul16(__m256i t) {
-    __m256i c = _mm256_shuffle_epi32(_mm256_srli_epi64(t, 48), 0x4E);  // low: top bits of high, high: of low
+    // lower half: the top bits of the upper half, and the other way round
+    __m256i c = _mm256_shuffle_epi32(_mm256_srli_epi64(t, 48), 0x4E);
     __m256i red = _mm256_xor_si256(_mm256_xor_si256(c, _mm256_slli_epi64(c, 1)),
                                    _mm256_xor_si256(_mm256_slli_epi64(c, 2), _mm256_slli_epi64(c, 7)));
 
     return _mm256_xor_si256(_mm256_slli_epi64(t, 16), _mm256_blend_epi32(red, c, 0xCC));
 }
 
-/* 16 blocks of one sector, two to a YMM register (VAES: one instruction does a round of
- * both). tw holds the 8 tweak pairs; on return, the next 16 blocks'. */
+/* Does 16 blocks of a sector, with two in each YMM register, as one VAES instruction does a
+ * round for both. tw contains the 8 pairs of tweaks, and gets updated to those of the next 16
+ * blocks. */
 #define VAES_XTS_16(ROUND, LAST)                                                                \
     do {                                                                                       \
         __m256i b0, b1, b2, b3, b4, b5, b6, b7;                                                \
@@ -936,9 +941,9 @@ static __inline __m256i vaes_xts_mul16(__m256i t) {
             tw[r] = vaes_xts_mul16(tw[r]);                                                     \
     } while (0)
 
-/* aesni_xts_sectors with 256-bit AES rounds (VAES), 16 blocks at a time: twice its speed
- * per core. Sectors are multiples of 32 blocks. In kernel mode the caller must have saved
- * the AVX state as well. All YMM registers are cleared on return. */
+/* The same as aesni_xts_sectors, but uses VAES and does 16 blocks at a time, which is twice as
+ * fast per core. Sectors have to be a multiple of 32 blocks. In kernel mode, the caller must
+ * have saved the AVX state as well. Clears all YMM registers before returning. */
 LUKS_VAES_FN
 static void vaes_xts_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t start_iv,
                              const uint8_t* in, uint8_t* out, size_t len) {
@@ -957,8 +962,8 @@ static void vaes_xts_sectors(const luks_crypto_ctx* ctx, bool encrypt, uint64_t 
         __m128i t = aesni_encrypt_one(ctx->aux_rk, anr, _mm_set_epi64x(0, (long long)iv));
         size_t nblocks = sec_size / 16;
 
-        // the first pair: the sector's tweak and its product with x; every next pair is the
-        // previous one times x^2
+        // The first pair is the sector's tweak and the same multiplied by x. Each further pair is
+        // the previous one multiplied by x^2.
         tw[0] = _mm256_inserti128_si256(_mm256_castsi128_si256(t), aesni_xts_mul2(t, mul_mask128), 1);
         for (unsigned int r = 1; r < 8; r++)
             tw[r] = vaes_xts_mul2(vaes_xts_mul2(tw[r - 1], mul_mask), mul_mask);
@@ -1142,7 +1147,7 @@ static void make_iv_block(uint8_t* b, uint64_t iv) {
     }
 }
 
-// Multiplies the XTS tweak by x in GF(2^128), little-endian convention (IEEE P1619).
+// Multiplies the XTS tweak by x in GF(2^128), in little-endian (IEEE P1619).
 static void xts_mul2(uint8_t* t) {
     unsigned int i;
     uint8_t carry = t[15] >> 7;
@@ -1230,7 +1235,7 @@ static void cbc_decrypt_sector(const luks_crypto_ctx* ctx, uint64_t iv, const ui
     while (nblocks > 0) {
         unsigned int n = nblocks >= 4 ? 4 : (unsigned int)nblocks, b;
 
-        memcpy(ct, in, n * 16); // save ciphertext, as in and out may alias
+        memcpy(ct, in, n * 16); // save the ciphertext, as in and out can be the same
         luks_aes_decrypt_blocks(ctx->enc_rk, ctx->dec_rk, ctx->num_rounds, ct, pt, n, use_hw);
 
         xor16(out, pt, prev);

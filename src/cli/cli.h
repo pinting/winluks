@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Internal declarations shared across winluks.exe CLI modules. */
+/* Declarations shared by the modules of winluks.exe. */
 
 #pragma once
 

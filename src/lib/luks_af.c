@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* LUKS anti-forensic information splitter, implemented from the LUKS1 On-Disk Format
- * Specification (section 2.4); compatible with cryptsetup, but no cryptsetup code is used. */
+/* The anti-forensic splitter used by LUKS, written from section 2.4 of the LUKS1 On-Disk Format
+ * Specification. This is compatible with cryptsetup but doesn't use any of its code. */
 
 #include "luks_user.h"
 #include <string.h>
 
-// Each digest-sized block i of buf is replaced by H(be32(i) || block), truncated for the last block.
+// Replaces each block i of buf by H(be32(i) || block). Blocks are the size of a digest, and the
+// last one is truncated.
 static void diffuse(uint8_t* buf, size_t len, int hash) {
     size_t hl = luks_hash_len(hash), pos = 0;
     uint32_t i = 0;

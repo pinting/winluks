@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* libluks: user-mode LUKS1/LUKS2 header parsing and key unwrapping.
- *
- * Portable C: builds for Windows (winluks.exe) and for the
- * Linux host, where it is unit-tested against headers made by cryptsetup. */
+/* libluks: parses LUKS1 and LUKS2 headers and unlocks keys in user mode. This is portable C.
+ * It's used on Windows by winluks.exe, and also built on Linux, where the unit tests run it on
+ * headers created by cryptsetup. */
 
 #pragma once
 
@@ -19,9 +18,9 @@ extern "C" {
 // error codes
 #define LUKS_OK                 0
 #define LUKS_ERR_IO             (-1)    // read failed
-#define LUKS_ERR_FORMAT         (-2)    // not LUKS, or corrupt header
-#define LUKS_ERR_UNSUPPORTED    (-3)    // valid LUKS, but uses something we can't do
-#define LUKS_ERR_NOKEY          (-4)    // no keyslot could be opened with this passphrase
+#define LUKS_ERR_FORMAT         (-2)    // not LUKS, or the header is damaged
+#define LUKS_ERR_UNSUPPORTED    (-3)    // valid, but uses something that we don't support
+#define LUKS_ERR_NOKEY          (-4)    // the passphrase doesn't match any keyslot
 #define LUKS_ERR_NOMEM          (-5)
 #define LUKS_ERR_ARG            (-6)
 
@@ -36,7 +35,7 @@ const char* luks_strerror(int err);
 
 typedef struct {
     int id;
-    uint64_t count;             // bytes processed
+    uint64_t count;             // number of bytes processed
     union {
         uint32_t s32[8];
         uint64_t s64[8];
@@ -60,19 +59,22 @@ int luks_pbkdf2(int hash, const uint8_t* pwd, size_t pwdlen, const uint8_t* salt
 /* ---- utilities ---- */
 
 void luks_wipe(void* p, size_t len);
-int luks_ct_memcmp(const void* a, const void* b, size_t len);      // 0 if equal, constant time
+int luks_ct_memcmp(const void* a, const void* b, size_t len);      // returns 0 if they're equal, in constant time
 int luks_base64_decode(const char* in, uint8_t* out, size_t outmax, size_t* outlen);
-bool luks_parse_uuid(const char* s, uint8_t* uuid);                 // 36 chars, NUL or end not required
-void luks_format_uuid(const uint8_t* uuid, char* out);              // 37 bytes incl. NUL
+// 36 characters, which don't have to be null-terminated
+bool luks_parse_uuid(const char* s, uint8_t* uuid);
+void luks_format_uuid(const uint8_t* uuid, char* out);              // 37 bytes including the null
 
-// Allocates memory that is locked into RAM where possible (keys, AF material). Zeroed.
+// Allocates zeroed memory for keys and AF material. If possible it's locked, so that it can't be
+// paged out.
 void* luks_secure_alloc(size_t len);
 void luks_secure_free(void* p, size_t len);
 
 /* ---- anti-forensic splitter ---- */
 
 int luks_af_merge(const uint8_t* src, uint8_t* dst, size_t key_size, uint32_t stripes, int hash);
-// Only used by tests (and a future luksFormat): src = key, dst = key_size * stripes, random = random fill
+// Only used by the tests, and perhaps a luksFormat in the future. src is the key, dst has room for
+// key_size * stripes bytes, and random contains the random data to use.
 int luks_af_split(const uint8_t* src, uint8_t* dst, size_t key_size, uint32_t stripes, int hash,
                   const uint8_t* random);
 
@@ -95,7 +97,7 @@ typedef struct {
     int hash;                   // pbkdf2
     uint32_t iterations;        // pbkdf2
     uint32_t time;              // argon2
-    uint32_t memory;            // argon2, KiB
+    uint32_t memory;            // argon2, in KiB
     uint32_t cpus;              // argon2
     uint8_t salt[LUKS_MAX_SALT];
     size_t salt_len;
@@ -103,9 +105,9 @@ typedef struct {
 
 typedef struct {
     int id;
-    bool usable;                // false: present but unsupported (reason in note)
-    int priority;               // 0 ignore, 1 normal, 2 high
-    uint32_t key_size;          // volume key bytes
+    bool usable;                // false if we don't support it, with the reason in note
+    int priority;               // 0 for ignore, 1 for normal, 2 for high
+    uint32_t key_size;          // size of the volume key in bytes
     luks_kdf kdf;
     char area_encryption[80];   // e.g. aes-xts-plain64
     uint32_t area_cipher, area_mode, area_key_size;
@@ -123,8 +125,8 @@ typedef struct {
     size_t salt_len;
     uint8_t digest[LUKS_HASH_MAX_LEN];
     size_t digest_len;
-    uint64_t keyslots;          // bitmask of keyslot ids
-    bool for_segment;           // references the active segment
+    uint64_t keyslots;          // bitmask of keyslot IDs
+    bool for_segment;           // refers to the active segment
 } luks_digest;
 
 typedef struct {
@@ -142,12 +144,12 @@ typedef struct {
 
     // data segment
     char cipher_spec[80];       // e.g. aes-xts-plain64
-    uint32_t cipher, mode;      // LUKS_CIPHER_*/LUKS_MODE_*; 0 if unsupported
-    bool iv_32bit;              // "plain" IVs (truncated to 32 bits)
+    uint32_t cipher, mode;      // LUKS_CIPHER_* and LUKS_MODE_*, or 0 if we don't support it
+    bool iv_32bit;              // "plain" IVs, i.e. truncated to 32 bits
     uint32_t sector_size;
-    uint64_t payload_offset;    // bytes
-    uint64_t payload_length;    // bytes, 0 = up to end of device
-    uint64_t iv_tweak;          // 512-byte units
+    uint64_t payload_offset;    // in bytes
+    uint64_t payload_length;    // in bytes, or 0 for everything up to the end of the device
+    uint64_t iv_tweak;          // in units of 512 bytes
     int segment_id;
 
     luks_keyslot slots[LUKS_MAX_KEYSLOTS];
@@ -155,22 +157,23 @@ typedef struct {
     luks_digest digests[LUKS_MAX_DIGESTS];
     int num_digests;
 
-    char unsupported[160];      // set if the volume can't be opened, with the reason
+    char unsupported[160];      // if the volume can't be opened, this is set to the reason
 } luks_header;
 
-// Parses and validates a header. device_size may be 0 if unknown.
-// On LUKS_ERR_FORMAT/UNSUPPORTED, err describes the problem.
+// Parses and checks a header. device_size can be 0 if it isn't known. For LUKS_ERR_FORMAT and
+// LUKS_ERR_UNSUPPORTED, err is set to a description of the problem.
 int luks_read_header(luks_read_fn rd, void* ctx, uint64_t device_size, luks_header* hdr, char* err, size_t errlen);
 
-// Tries keyslots (all usable ones by priority, or only `slot` if >= 0). On success the
-// volume key is written to key (LUKS_MAX_KEY bytes), and *key_len / *slot_used are set.
+// Tries to unlock a keyslot. If slot is -1 this tries all usable ones by priority, and otherwise
+// only that slot. On success the volume key is written to key, which has to be LUKS_MAX_KEY bytes,
+// and *key_len and *slot_used are set.
 int luks_unlock(const luks_header* hdr, luks_read_fn rd, void* ctx, const uint8_t* pass, size_t passlen,
                 int slot, uint8_t* key, uint32_t* key_len, int* slot_used);
 
-// Checks a volume key against the header's digest (used by tests).
+// Checks a volume key against the digest in the header. Only used by the tests.
 int luks_verify_key(const luks_header* hdr, const uint8_t* key, uint32_t key_len);
 
-// Maps an "aes-xts-plain64"-style spec. Returns false if unsupported.
+// Parses a cipher specification such as "aes-xts-plain64". Returns false if we don't support it.
 bool luks_parse_cipher_spec(const char* spec, uint32_t* cipher, uint32_t* mode, bool* iv_32bit);
 
 /* ---- JSON (exposed for tests) ---- */
@@ -185,26 +188,27 @@ bool luks_parse_cipher_spec(const char* spec, uint32_t* cipher, uint32_t* mode, 
 
 typedef struct _luks_json {
     int type;
-    char* key;                  // member name, if in an object
+    char* key;                  // name, if this is a member of an object
     char* str;                  // string value
-    bool is_int;                // number is an integer that fits in int64
+    bool is_int;                // the number is an integer and fits in an int64
     int64_t num;
-    struct _luks_json* child;   // first element / member
+    struct _luks_json* child;   // first element or member
     struct _luks_json* next;
 } luks_json;
 
 typedef struct {
-    void* blocks;               // arena, freed by luks_json_free
+    void* blocks;               // memory blocks, freed by luks_json_free
     size_t num_nodes;
 } luks_json_doc;
 
-// Parses len bytes (stops at the first NUL). Returns root or NULL; err set on failure.
+// Parses up to len bytes, stopping at the first null. Returns the root, or NULL with err set.
 luks_json* luks_json_parse(luks_json_doc* doc, const char* text, size_t len, char* err, size_t errlen);
 void luks_json_free(luks_json_doc* doc);
 const luks_json* luks_json_get(const luks_json* obj, const char* key);
 const char* luks_json_get_string(const luks_json* obj, const char* key);
 bool luks_json_get_int(const luks_json* obj, const char* key, int64_t* val);
-bool luks_json_get_u64_string(const luks_json* obj, const char* key, uint64_t* val);   // "123" (LUKS2 64-bit values)
+// for 64-bit values in LUKS2, which are strings such as "123"
+bool luks_json_get_u64_string(const luks_json* obj, const char* key, uint64_t* val);
 
 #ifdef __cplusplus
 }

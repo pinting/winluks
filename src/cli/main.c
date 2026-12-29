@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* winluks.exe entry point and command dispatch. */
+/* The entry point of winluks.exe, which calls the right command. */
 
 #include "cli.h"
 #include <stdio.h>
@@ -44,7 +44,7 @@ void cli_usage(void) {
 int wmain(int argc, WCHAR** argv) {
     const WCHAR* cmd;
 
-    // console output is UTF-8; names may be anything
+    // use UTF-8 for output, as names can contain any characters
     SetConsoleOutputCP(CP_UTF8);
     setvbuf(stdout, NULL, _IOFBF, 65536);
 

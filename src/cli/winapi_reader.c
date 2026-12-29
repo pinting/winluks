@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Sector-aligned device and file readers for LUKS header/keyslot I/O. */
+/* Reads LUKS headers and keyslots from devices, in whole sectors, and from files. */
 
 #include "winapi.h"
 #include <stddef.h>
@@ -15,7 +15,7 @@
  * ------------------------------------------------------------------------ */
 
 static void nt_to_win32(const WCHAR* nt_path, WCHAR* out, size_t chars) {
-    // \Device\... is reachable as \\?\GLOBALROOT\Device\...
+    // \Device\... can be accessed as \\?\GLOBALROOT\Device\...
     _snwprintf(out, chars, L"\\\\?\\GLOBALROOT%ls", nt_path);
     out[chars - 1] = 0;
 }
@@ -95,7 +95,7 @@ int wl_reader_read(void* ctx, uint64_t offset, void* buf, size_t len) {
     }
 
     if (r->sector <= 1) {
-        // file: plain reads
+        // this is a file, so we can read it normally
         OVERLAPPED ov;
         DWORD done;
 
@@ -143,7 +143,7 @@ int wl_reader_read(void* ctx, uint64_t offset, void* buf, size_t len) {
     if (ret == 0)
         memcpy(buf, tmp + (offset - start), len);
 
-    // headers hold key material
+    // headers contain key material
     SecureZeroMemory(tmp, alen);
     VirtualFree(tmp, 0, MEM_RELEASE);
 

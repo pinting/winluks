@@ -40,7 +40,7 @@ if errorlevel 1 (
 
 call :install
 set "RC=%errorlevel%"
-rem the window that UAC opened closes at the end
+rem otherwise the window opened by UAC would close at the end
 if defined ELEVATED pause
 exit /b %RC%
 
@@ -55,7 +55,7 @@ for %%F in (winluks.sys winluks.exe winlukstray.exe uninstall.bat) do (
     )
 )
 
-rem what Enter means: what is set already
+rem defaults, used if the user presses Enter
 set "DEFAULT_REMOVABLE=0"
 call :reg_dword DEFAULT_REMOVABLE "HKLM\SYSTEM\CurrentControlSet\Services\winluks\Parameters" AllowRemovable
 call :ask_removable %DEFAULT_REMOVABLE%
@@ -67,7 +67,8 @@ echo Installing WinLUKS to %INSTALL_DIR%...
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 call :lock_dir "%INSTALL_DIR%" || exit /b 1
 
-rem the tray goes, and its file is let go of before it is replaced: taskkill doesn't wait
+rem Close the tray program, and wait until its file can be replaced, as taskkill doesn't wait for
+rem this.
 taskkill /F /IM winlukstray.exe >nul 2>&1
 for /L %%i in (1,1,20) do (
     tasklist /FI "IMAGENAME eq winlukstray.exe" 2>nul | find /I "winlukstray.exe" >nul || goto :tray_gone
@@ -85,7 +86,8 @@ call :copy_retry "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winluks.bat" 
 echo Installing WinLUKS driver...
 "%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.sys" %REMOVABLE_FLAG%
 if errorlevel 1 (
-    rem before the restart that brings test signing it installs, but can't start
+    rem if test signing only becomes active after a restart, the driver gets installed but can't be
+    rem started yet
     if not defined RESTART exit /b 1
     sc query WinLUKS >nul 2>&1 || exit /b 1
     fc /b "%INSTALL_DIR%\winluks.sys" "%SystemRoot%\System32\drivers\winluks.sys" >nul 2>&1 || exit /b 1
@@ -108,7 +110,8 @@ if errorlevel 1 (
 ) else (
     echo %TASK_NAME% auto-start task already exists.
 )
-rem schtasks makes tasks that don't start on battery, end when the laptop is unplugged, and end after three days
+rem By default, tasks created by schtasks don't start on battery, and end after three days or when
+rem the laptop is unplugged.
 powershell -NoProfile -Command ^
     "$t = Get-ScheduledTask -TaskName $env:TASK_NAME -ErrorAction Stop;" ^
     "$t.Settings.DisallowStartIfOnBatteries = $false; $t.Settings.StopIfGoingOnBatteries = $false; $t.Settings.ExecutionTimeLimit = 'PT0S';" ^
@@ -121,7 +124,7 @@ echo WinLUKS installation complete. Uninstaller saved to %INSTALL_DIR%\uninstall
 if defined RESTART echo Restart Windows before opening containers.
 exit /b 0
 
-rem Sets ALLOW_REMOVABLE to 1 or 0; %1 is what Enter means.
+rem Asks whether to set ALLOW_REMOVABLE to 1 or 0. %1 is the default.
 :ask_removable
 if defined ALLOW_REMOVABLE exit /b 0
 set "ALLOW_REMOVABLE=%~1"
@@ -134,18 +137,18 @@ set ANSWER | findstr /I /R /X /C:"ANSWER=y" /C:"ANSWER=yes" >nul && set "ALLOW_R
 set ANSWER | findstr /I /R /X /C:"ANSWER=n" /C:"ANSWER=no" >nul && set "ALLOW_REMOVABLE=0"
 exit /b 0
 
-rem Sets %1 to the number %3 of the registry key %2, if there is one.
+rem Sets %1 to the DWORD value %3 of the registry key %2, if it exists.
 :reg_dword
 for /f "tokens=3" %%V in ('reg query "%~2" /v "%~3" 2^>nul ^| findstr /C:"REG_DWORD"') do set /a "%~1=%%V"
 exit /b 0
 
-rem Sets RESTART if Windows isn't running with test signing yet.
+rem Sets RESTART if test signing isn't active yet.
 :test_signing
 set "RESTART="
 reg query "HKLM\SYSTEM\CurrentControlSet\Control" /v SystemStartOptions 2>nul | findstr /I /C:"TESTSIGNING" >nul
 if errorlevel 1 set "RESTART=1"
 if defined RESTART (
-    rem (0: protection is on; -1, which "if errorlevel" takes for success, that it is off)
+    rem 0 means that protection is on, and -1 that it's off. "if errorlevel" treats -1 as success.
     manage-bde -status %SystemDrive% -protectionaserrorlevel >nul 2>&1 && (
         echo Error: BitLocker protects %SystemDrive% and would ask for its recovery key after this change.
         echo Suspend it until the next restart, then run install.bat again:
@@ -162,7 +165,7 @@ if errorlevel 1 (
 if defined RESTART echo Turned on test signing.
 exit /b 0
 
-rem what both WinLUKS and WinExt4 need: no hibernation, and so no fast startup
+rem Both WinLUKS and WinExt4 need hibernation to be disabled, which includes fast startup.
 :check_hibernation
 reg query "HKLM\SYSTEM\CurrentControlSet\Control\Power" /v HibernateEnabled 2>nul | findstr /C:"0x1" >nul
 if not errorlevel 1 (
@@ -171,9 +174,10 @@ if not errorlevel 1 (
 )
 exit /b 0
 
-rem Only administrators may change what is in %1, which elevated programs run (the tray at logon,
-rem the uninstaller): a folder made in C:\ lets every user write in it, and rename it with its
-rem parent. Its parent keeps what it gives its other folders, but not the right to rename them.
+rem Allows only administrators to change the contents of %1. Elevated programs use the tray program
+rem and the uninstaller in there. By default every user can write to a directory created in C:\, or
+rem rename its parent. The parent keeps the permissions that it passes on to other directories, but
+rem users lose the right to rename them.
 :lock_dir
 for %%P in ("%~1\..") do set "LOCK_PARENT=%%~fP"
 set "LOCK_DIR=%~1"
@@ -189,11 +193,12 @@ icacls "%LOCK_PARENT%" /setowner *S-1-5-32-544 /Q >nul || exit /b 1
 icacls "%LOCK_PARENT%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX *S-1-5-11:(OI)(CI)(IO)M *S-1-3-0:(OI)(CI)(IO)F /Q >nul || exit /b 1
 icacls "%LOCK_DIR%" /setowner *S-1-5-32-544 /T /C /Q >nul || exit /b 1
 icacls "%LOCK_DIR%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q >nul || exit /b 1
-rem what is in it takes the folder's rights only (an empty folder: nothing to do)
+rem make everything in it inherit these permissions, this fails harmlessly if it's empty
 icacls "%LOCK_DIR%\*" /reset /T /C /Q >nul 2>&1
 exit /b 0
 
-rem a copy over a file something hasn't let go of yet (a process exiting, a scan): tried for 10 s
+rem Copies a file, retrying for 10 seconds if the existing one is still in use, for instance by a
+rem process that's exiting or by a virus scanner.
 :copy_retry
 for /L %%i in (1,1,10) do (
     copy /Y "%~1" "%~2" >nul 2>&1 && exit /b 0

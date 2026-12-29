@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Subprocess runner for winluks.exe (hidden window, piped stdin/stdout/stderr). */
+/* Runs winluks.exe with a hidden window, and pipes for stdin, stdout and stderr. */
 
 #include "tray.h"
 #include <stdio.h>
@@ -97,7 +97,8 @@ bool tray_run_winluks(const WCHAR* exe, const WCHAR* args, const char* stdin_dat
             break;
     }
     if (out && out_cap) out[pos] = 0;
-    // more than fits: winluks.exe mustn't wait for somebody to read the rest
+    // The output is too large. Close the pipe, so that winluks.exe doesn't wait for somebody to
+    // read the rest.
     CloseHandle(out_r); out_r = NULL;
 
     if (err_r && err_out && err_cap > 1) {

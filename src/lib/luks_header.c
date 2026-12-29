@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* LUKS1 and LUKS2 header parsing, validation and keyslot unwrapping.
+/* Parses and checks LUKS1 and LUKS2 headers, and unlocks keyslots.
  *
- * References: LUKS1 On-Disk Format Specification 1.2.3, LUKS2 On-Disk Format
- * Specification 1.1.x, and cryptsetup's observable behaviour (headers it makes,
- * limits it enforces); no cryptsetup code is used. Everything read from
- * the disk is untrusted and bounds-checked. */
+ * Based on the LUKS1 On-Disk Format Specification 1.2.3, the LUKS2 On-Disk Format Specification
+ * 1.1.x, and how cryptsetup behaves, i.e. the headers that it creates and the limits that it
+ * enforces. This doesn't use any code from cryptsetup. Nothing read from the disk can be
+ * trusted, so everything is checked against its bounds. */
 
 #include "luks_user.h"
 #include "luks_crypto.h"
@@ -23,8 +23,8 @@
 #define LUKS1_DIGEST_SIZE       20
 
 #define LUKS2_BIN_HDR           4096
-#define LUKS_MAX_AF_SIZE        (128u * 1024 * 1024)    // largest keyslot area we'll read
-#define LUKS_MAX_ARGON2_MEMORY  (4u * 1024 * 1024)      // KiB (4 GiB), as cryptsetup
+#define LUKS_MAX_AF_SIZE        (128u * 1024 * 1024)    // size of the largest keyslot area that we read
+#define LUKS_MAX_ARGON2_MEMORY  (4u * 1024 * 1024)      // in KiB, i.e. 4 GiB, the same as cryptsetup
 #define LUKS_MAX_ARGON2_CPUS    64
 
 static const uint8_t magic1[6] = { 'L', 'U', 'K', 'S', 0xba, 0xbe };
@@ -53,7 +53,7 @@ static uint64_t be64(const uint8_t* p) {
     return ((uint64_t)be32(p) << 32) | be32(p + 4);
 }
 
-// Copies a fixed-size, possibly unterminated on-disk string.
+// Copies a string of fixed size from disk, which might not be null-terminated.
 static void copy_field(char* dst, size_t dstlen, const uint8_t* src, size_t srclen) {
     size_t n = 0;
 
@@ -227,7 +227,7 @@ static int read_luks1(const uint8_t* h, uint64_t device_size, luks_header* hdr, 
             snprintf(slot->note, sizeof(slot->note), "unsupported");
     }
 
-    // detached headers (payload offset 0) aren't supported
+    // we don't support detached headers, which have a payload offset of 0
     if (hdr->payload_offset == 0) {
         if (!hdr->unsupported[0])
             seterr(hdr->unsupported, sizeof(hdr->unsupported), "detached LUKS headers are not supported");
@@ -260,12 +260,13 @@ static bool hdr_size_ok(uint64_t s) {
 }
 
 typedef struct {
-    uint8_t* area;          // hdr_size bytes: binary header + JSON
+    uint8_t* area;          // hdr_size bytes, containing the binary header and the JSON
     uint64_t hdr_size;
     uint64_t seqid;
 } luks2_candidate;
 
-// Reads and checksums the header at offset. Returns true if valid; the caller frees cand->area.
+// Reads the header at offset and checks its checksum. Returns true if it's valid. The caller has to
+// free cand->area.
 static bool read_luks2_candidate(luks_read_fn rd, void* ctx, uint64_t offset, bool secondary, uint64_t device_size,
                                  luks2_candidate* cand) {
     uint8_t bin[LUKS2_BIN_HDR], csum[LUKS_HASH_MAX_LEN], stored[64];
@@ -333,7 +334,7 @@ static bool read_luks2_candidate(luks_read_fn rd, void* ctx, uint64_t offset, bo
     return true;
 }
 
-// Parses a JSON object key ("0".."31") into an id.
+// Parses the key of a JSON object ("0" to "31") as an ID.
 static int parse_id(const char* s, int max) {
     int v = 0;
 
@@ -379,8 +380,8 @@ static bool decode_b64_field(const luks_json* obj, const char* key, uint8_t* out
 typedef struct {
     luks_header* hdr;
     uint64_t hdr_size;
-    uint64_t meta_end;      // where the keyslots' areas end
-    uint64_t device_size;   // 0: not known
+    uint64_t meta_end;      // end of the keyslot areas
+    uint64_t device_size;   // 0 if unknown
     char* err;
     size_t errlen;
 } luks2_parser;
@@ -391,7 +392,7 @@ typedef struct {
 #define PRINTF_LIKE(fmt, args)
 #endif
 
-// The metadata is damaged: what the caller returns.
+// Returns an error for damaged metadata.
 static PRINTF_LIKE(2, 3) int invalid(luks2_parser* p, const char* fmt, ...) {
     va_list ap;
 
@@ -404,7 +405,8 @@ static PRINTF_LIKE(2, 3) int invalid(luks2_parser* p, const char* fmt, ...) {
     return LUKS_ERR_FORMAT;
 }
 
-// The metadata is fine, but this can't open the volume. The first reason is kept.
+// Records that the metadata is valid but that we can't open the volume. Only the first reason is
+// kept.
 static PRINTF_LIKE(2, 3) void set_unsupported(luks2_parser* p, const char* fmt, ...) {
     va_list ap;
 
@@ -437,7 +439,8 @@ static int parse_config(luks2_parser* p, const luks_json* config) {
 
     p->meta_end = (2 * p->hdr_size) + keyslots_size;
 
-    // Requirements we don't know (e.g. an interrupted online re-encryption) make the volume unsafe to touch.
+    // If there are any requirements that we don't know, such as after an interrupted online
+    // re-encryption, using the volume isn't safe.
     req = luks_json_get(config, "requirements");
     mand = req ? luks_json_get(req, "mandatory") : NULL;
 
@@ -459,7 +462,7 @@ static int parse_config(luks2_parser* p, const luks_json* config) {
     return LUKS_OK;
 }
 
-// Where a crypt segment's data is.
+// Reads the location of a crypt segment's data.
 static int parse_segment_range(luks2_parser* p, const luks_json* seg, const char* size) {
     luks_header* hdr = p->hdr;
 
@@ -476,7 +479,7 @@ static int parse_segment_range(luks2_parser* p, const luks_json* seg, const char
         (hdr->payload_length != 0 && hdr->payload_length > p->device_size - hdr->payload_offset)))
         return invalid(p, "LUKS2: data segment extends beyond the end of the device");
 
-    // dm-crypt rejects an iv_offset that isn't a multiple of the sector size
+    // dm-crypt refuses an iv_offset that isn't a multiple of the sector size
     if (hdr->iv_tweak % (hdr->sector_size / 512) != 0)
         return invalid(p, "LUKS2: invalid iv_tweak");
 
@@ -550,7 +553,8 @@ static int parse_segments(luks2_parser* p, const luks_json* segments) {
     return LUKS_OK;
 }
 
-// Reads a digest into the next free place of the header, which it only takes if it can be used.
+// Reads a digest into the next free entry of the header. The entry only counts as used if we
+// support the digest.
 static int parse_digest(luks2_parser* p, const luks_json* c) {
     luks_header* hdr = p->hdr;
     const char *type, *hash;
@@ -608,8 +612,9 @@ static int parse_digest(luks2_parser* p, const luks_json* c) {
     return LUKS_OK;
 }
 
-/* The parts of a keyslot. Each one either fails (the metadata is damaged), or reads its part. A keyslot that is fine but
- * can't be used here gets a note that says why, and its other parts aren't read. */
+/* These functions parse the parts of a keyslot. They return an error if the metadata is damaged.
+ * If a keyslot is valid but we can't use it, it gets a note with the reason, and we skip its
+ * other parts. */
 
 static PRINTF_LIKE(2, 3) int set_note(luks_keyslot* slot, const char* fmt, ...) {
     va_list ap;
@@ -621,7 +626,7 @@ static PRINTF_LIKE(2, 3) int set_note(luks_keyslot* slot, const char* fmt, ...) 
     return LUKS_OK;
 }
 
-// The anti-forensic splitter.
+// Parses the parameters of the anti-forensic splitter.
 static int parse_slot_af(luks_keyslot* slot, const luks_json* af) {
     const char* type = luks_json_get_string(af, "type");
     const char* hash = luks_json_get_string(af, "hash");
@@ -750,7 +755,8 @@ static int parse_keyslot(luks2_parser* p, const luks_json* c) {
     if (id < 0 || c->type != LUKS_JSON_OBJECT)
         return invalid(p, "LUKS2: invalid keyslot id");
 
-    // (each ID is there once, as the JSON parser refuses duplicate names: there are never too many)
+    // There can't be too many of these, as the JSON parser refuses duplicate names, so each ID only
+    // exists once.
     slot = &hdr->slots[hdr->num_slots++];
     memset(slot, 0, sizeof(*slot));
     slot->id = id;
@@ -829,7 +835,7 @@ static int parse_luks2_json(luks2_parser* p, const luks_json* root) {
     if (ret == LUKS_OK)
         ret = parse_segments(p, segments);
 
-    // the digests need the segment, the keyslots need both
+    // Digests refer to segments, and keyslots to both.
     for (c = digests->child; c && ret == LUKS_OK; c = c->next) {
         ret = parse_digest(p, c);
     }
@@ -860,7 +866,8 @@ static int read_luks2(luks_read_fn rd, void* ctx, uint64_t device_size, luks_hea
     if (prim.area)
         read_luks2_candidate(rd, ctx, prim.hdr_size, true, device_size, &sec);
     else {
-        // primary is damaged: look for the secondary at all possible offsets
+        // The primary header is damaged, so look for the secondary one at all of its possible
+        // offsets.
         for (off = 0x4000; off <= 0x400000 && !sec.area; off <<= 1) {
             read_luks2_candidate(rd, ctx, off, true, device_size, &sec);
         }
@@ -874,7 +881,8 @@ static int read_luks2(luks_read_fn rd, void* ctx, uint64_t device_size, luks_hea
         return LUKS_ERR_FORMAT;
     }
 
-    // after an interrupted metadata update, the copy with the higher seqid is current
+    // If an update of the metadata was interrupted, the copy with the higher seqid is the current
+    // one.
     if (prim.area && sec.area)
         use = sec.seqid > prim.seqid ? &sec : &prim;
     else
@@ -943,7 +951,7 @@ int luks_read_header(luks_read_fn rd, void* ctx, uint64_t device_size, luks_head
     version = be16(h + 6);
 
     if (memcmp(h, magic1, 6)) {
-        // LUKS2 may still be recoverable from the secondary header
+        // For LUKS2, we might still be able to use the secondary header.
         ret = read_luks2(rd, ctx, device_size, hdr, err, errlen);
 
         if (ret == LUKS_ERR_FORMAT && err && errlen > 0)
@@ -1063,7 +1071,8 @@ static int try_slot(const luks_header* hdr, const luks_keyslot* slot, luks_read_
         goto end;
     }
 
-    // keyslot areas always use 512-byte sectors with IVs counted from the start of the area
+    // keyslot areas always use 512-byte sectors, with IVs starting at 0 at the beginning of the
+    // area
     if (luks_crypto_init(cctx, slot->area_cipher, slot->area_mode, 512, slot_key, slot->area_key_size) != LUKS_CRYPTO_OK) {
         ret = LUKS_ERR_UNSUPPORTED;
         goto end;
@@ -1108,7 +1117,7 @@ int luks_unlock(const luks_header* hdr, luks_read_fn rd, void* ctx, const uint8_
             int r;
 
             if (slot >= 0) {
-                if (ks->id != slot || prio != 0) // explicit slot: try it once, whatever its priority
+                if (ks->id != slot || prio != 0) // if the user has chosen a slot, try it once whatever its priority is
                     continue;
             } else if (ks->priority != prio || prio == 0)
                 continue;
@@ -1129,7 +1138,7 @@ int luks_unlock(const luks_header* hdr, luks_read_fn rd, void* ctx, const uint8_
                 return LUKS_OK;
             }
 
-            // remember real errors, but keep trying other slots
+            // Remember actual errors, but carry on with the other slots.
             if (r != LUKS_ERR_NOKEY)
                 ret = r;
         }

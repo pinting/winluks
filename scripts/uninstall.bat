@@ -19,7 +19,7 @@ set "TASK_NAME=WinLuksTray"
 echo Stopping winlukstray.exe...
 taskkill /F /IM winlukstray.exe >nul 2>&1
 
-rem the driver goes before anything else is removed: that is refused while a container is open
+rem Remove the driver before anything else, as this fails if there's a container open.
 if exist "%INSTALL_DIR%\winluks.exe" (
     echo Uninstalling WinLUKS driver...
     "%INSTALL_DIR%\winluks.exe" uninstall || goto refused
@@ -56,7 +56,8 @@ if /I not "%~f0"=="%INSTALL_DIR%\uninstall-winluks.bat" (
     if exist "%INSTALL_DIR%\uninstall-winluks.bat" del /F /Q "%INSTALL_DIR%\uninstall-winluks.bat" >nul 2>&1
     exit /b 0
 )
-rem the installed copy deletes itself: the goto ends the batch file, the line is already read
+rem The installed copy deletes itself. The goto ends the batch file, and the rest of the line has
+rem already been read.
 (goto) 2>nul & del /F /Q "%~f0" & ver >nul
 
 :refused

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Disk/partition enumeration, LUKS header probing, and device name resolution. */
+/* Lists disks and partitions, looks for LUKS headers on them, and converts device names. */
 
 #include "winapi.h"
 #include <stdio.h>
@@ -166,7 +166,7 @@ DWORD wl_enum_devices(wl_device** devs, size_t* n) {
         free(layout);
         CloseHandle(h);
 
-        // the whole disk: a container without a partition table
+        // Also check the whole disk, as it could be a container without a partition table.
         memset(&d, 0, sizeof(d));
         d.disk = disk;
         d.partition = 0;
@@ -203,7 +203,7 @@ DWORD wl_resolve_device(const WCHAR* arg, WCHAR* nt_path, size_t chars, wl_devic
             if (devs[i].is_luks && !memcmp(devs[i].uuid, uuid, 16)) {
                 if (found) {
                     free(devs);
-                    return ERROR_DUP_NAME;   // two containers with one UUID (a clone?)
+                    return ERROR_DUP_NAME;   // two containers have the same UUID, so one of them might be a clone
                 }
 
                 wcsncpy(nt_path, devs[i].nt_path, chars);
@@ -235,7 +235,7 @@ DWORD wl_resolve_device(const WCHAR* arg, WCHAR* nt_path, size_t chars, wl_devic
 
             if (!devs[i].gpt || StringFromGUID2(&devs[i].gpt_id, s, 40) != 39)
                 continue;
-            if (!_wcsnicmp(s + 1, g, 36)) {   // StringFromGUID2 gives {...}
+            if (!_wcsnicmp(s + 1, g, 36)) {   // StringFromGUID2 puts braces around it
                 wcsncpy(nt_path, devs[i].nt_path, chars);
                 nt_path[chars - 1] = 0;
                 if (info)

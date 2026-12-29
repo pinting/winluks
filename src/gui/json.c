@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Minimal strict JSON parser for winluks.exe --json outputs. */
+/* A simple strict JSON parser for the output of winluks.exe --json. */
 
 #include "tray.h"
 #include <stdlib.h>

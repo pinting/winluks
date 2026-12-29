@@ -64,7 +64,7 @@ static int b64val(char c) {
     return -1;
 }
 
-// Strict RFC 4648 base64 with padding, as written by cryptsetup.
+// Decodes base64 (RFC 4648) as written by cryptsetup. This is strict and requires padding.
 int luks_base64_decode(const char* in, uint8_t* out, size_t outmax, size_t* outlen) {
     size_t len = strlen(in), i, n = 0;
 
@@ -77,7 +77,7 @@ int luks_base64_decode(const char* in, uint8_t* out, size_t outmax, size_t* outl
 
         for (j = 0; j < 4; j++) {
             if (in[i + j] == '=') {
-                // padding only allowed at the very end, in the last 2 positions
+                // only allow padding in the last two characters
                 if (i + 4 != len || j < 2)
                     return LUKS_ERR_FORMAT;
 
@@ -172,7 +172,7 @@ void* luks_secure_alloc(size_t len) {
     if (!p)
         return NULL;
 
-    VirtualLock(p, len); // best effort: may fail for large buffers if the working set is small
+    VirtualLock(p, len); // this can fail for large buffers if the working set is small, which we ignore
 #else
     p = calloc(1, len);
     if (!p)

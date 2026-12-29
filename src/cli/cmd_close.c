@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Lock command: winluks close. */
+/* The command for locking a volume: winluks close. */
 
 #include "cli.h"
 #include <stdio.h>
@@ -9,7 +9,8 @@
 #include <string.h>
 #include <wchar.h>
 
-// Finds the volume a close argument refers to: "X:", a volume number, UUID or device.
+// Finds the volume that an argument to close refers to. This can be "X:", a volume number, a UUID
+// or a device.
 static winluks_volume_info* find_volume(winluks_list_reply* vols, const WCHAR* arg) {
     WCHAR nt_path[MAX_PATH];
     uint8_t uuid[16];
@@ -71,8 +72,9 @@ static int close_one(HANDLE ctl, winluks_volume_info* v, bool force) {
     if (letter)
         wl_notify_remove_pending(letter);
 
-    /* Locking the volume tells Explorer and others that registered for notifications on their
-     * handles to let go, but they may do so only after the first attempt failed: try a few times. */
+    /* Locking the volume tells Explorer and other programs with handles to let go, if they've
+     * registered for this. They might only do so after the first attempt has failed, so try this
+     * a few times. */
     for (int attempt = 0; ; attempt++) {
         err = wl_driver_close(ctl, v->volume_number, NULL, force ? WINLUKS_CLOSE_FORCE : 0);
         if (err != ERROR_BUSY || attempt == 5)

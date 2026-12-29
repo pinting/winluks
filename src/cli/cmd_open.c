@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Unlock command: winluks open. */
+/* The command for unlocking a volume: winluks open. */
 
 #include "cli.h"
 #include "luks_foreign.h"
@@ -28,7 +28,7 @@ static int assign_letter(const WCHAR* devname, const open_opts* o, WCHAR* assign
 
     *assigned = 0;
 
-    // the mount manager may have restored a remembered letter, or picked one itself
+    // the mount manager might have restored a letter that it remembered, or chosen one itself
     for (i = 0; i < 20 && !cur; i++) {
         WCHAR volname[80];
 
@@ -61,7 +61,8 @@ static int assign_letter(const WCHAR* devname, const open_opts* o, WCHAR* assign
         err = wl_mm_create_point(link, devname);
         if (err) {
             if (o->letter) {
-                // asked for that letter (a script may rely on it): the caller closes the volume again
+                // The user has asked for this letter, and a script might depend on it. So the
+                // caller closes the volume again.
                 fprintf(stderr, "winluks: can't assign %lc: (error %lu)\n", want, err);
                 return cli_exit_code_for(err);
             }
@@ -76,7 +77,8 @@ static int assign_letter(const WCHAR* devname, const open_opts* o, WCHAR* assign
     return EXIT_OK;
 }
 
-// What the device starts with, if that is something else than a LUKS container (NULL: nothing we know)
+// If the device starts with something other than a LUKS container, returns what it is, or NULL if
+// it's nothing that we recognize.
 static const char* foreign_start(wl_reader* dev, const luks_header* hdr) {
     static const uint8_t magic[6] = { 'L', 'U', 'K', 'S', 0xba, 0xbe };
     static uint8_t probe[LUKS_FOREIGN_PROBE_BYTES];
@@ -85,14 +87,15 @@ static const char* foreign_start(wl_reader* dev, const luks_header* hdr) {
     if (len < 512 || wl_reader_read(dev, 0, probe, len))
         return NULL;
 
-    // this container's own first header, damaged (even its UUID may be): the second one is there for that
+    // This is the container's own first header, but damaged, which can include its UUID. This is
+    // what the second header is for.
     if (hdr->version == 2 && hdr->secondary_valid && !hdr->primary_valid && !memcmp(probe, magic, 6))
         return NULL;
 
     return luks_foreign_signature(probe, len, dev->sector, dev->size, hdr->uuid);
 }
 
-// false: the arguments make no sense
+// Returns false if the arguments are invalid.
 static bool parse_options(int argc, WCHAR** argv, open_opts* o) {
     const struct { const WCHAR* name; bool* set; } switches[] = {
         { L"--no-letter", &o->no_letter },
@@ -161,14 +164,14 @@ static bool parse_options(int argc, WCHAR** argv, open_opts* o) {
     return o->device && !(o->no_letter && o->letter);
 }
 
-// what one run of the command has at hand
+// State of the open command.
 typedef struct {
     open_opts o;
     WCHAR nt_path[MAX_PATH];
-    wl_reader dev, hrd; // the device, and where its header is (the same, but with --header)
+    wl_reader dev, hrd; // the device, and what its header gets read from, which is the same without --header
     bool have_dev;
     luks_header* hdr;
-    uint64_t payload_length; // 0: all there is
+    uint64_t payload_length; // 0 means everything
     uint8_t* key;
     uint32_t key_len;
     HANDLE ctl;
@@ -184,8 +187,9 @@ static void close_device(opening* c) {
     c->have_dev = false;
 }
 
-// Before asking for the passphrase: what the driver would refuse anyway. (WINLUKS_TEST_SKIP_... leaves the refusal to
-// the driver, so the tests can check that it does refuse.)
+// Checks for anything that the driver would refuse anyway, before asking for the passphrase. If
+// WINLUKS_TEST_SKIP_... is set we leave this to the driver, so that the tests can check that it
+// does refuse.
 static int check_device(opening* c) {
     const open_opts* o = &c->o;
     const luks_header* hdr = c->hdr;
@@ -196,9 +200,9 @@ static int check_device(opening* c) {
         return EXIT_ERROR;
     }
 
-    /* A detached header can't tell whether the device is the right one; one that holds a
-     * partition table or a file system certainly isn't (disk numbers change when disks come
-     * and go). The driver checks this too. */
+    /* A detached header can't tell us whether this is the right device. But if it contains a
+     * partition table or a filesystem it's the wrong one, as disk numbers change when disks are
+     * added or removed. The driver checks this as well. */
     if (o->header && !_wgetenv(L"WINLUKS_TEST_SKIP_DEVICE_CHECK")) {
         what = foreign_start(&c->dev, hdr);
 
@@ -210,9 +214,10 @@ static int check_device(opening* c) {
         }
     }
 
-    /* Only the second copy of a LUKS2 header is good. Either the first one is damaged, or the disk was
-     * formatted with something that left the second one alone (exFAT does): opening the old container
-     * then, and writing to it, would destroy what is there now. */
+    /* Only the second copy of the LUKS2 header is valid. Either the first one is damaged, or the
+     * disk has been formatted with something that didn't overwrite the second one, such as
+     * exFAT. In that case, opening the old container and writing to it would destroy what's
+     * there now. */
     if (!o->header && hdr->version == 2 && !hdr->primary_valid) {
         what = foreign_start(&c->dev, hdr);
 
@@ -231,8 +236,9 @@ static int check_device(opening* c) {
     return EXIT_OK;
 }
 
-// "plain" IVs are the sector number truncated to 32 bits, as in dm-crypt: past 2 TiB they repeat. That is the format
-// (Linux reads and writes such containers the same way), so it's opened, but with a word on what it means.
+// "plain" IVs are the sector number truncated to 32 bits, as in dm-crypt, so they repeat after 2
+// TiB. This is part of the format, and Linux treats these containers in the same way. So we open
+// it, but print a warning.
 static void warn_of_short_ivs(const luks_header* hdr, uint64_t len) {
     const char* dash = strrchr(hdr->cipher_spec, '-');
 
@@ -244,7 +250,7 @@ static void warn_of_short_ivs(const luks_header* hdr, uint64_t len) {
             (int)(dash ? dash - hdr->cipher_spec : 0), hdr->cipher_spec);
 }
 
-// the data area, checked against the data device
+// Works out where the data is, and checks this against the size of the data device.
 static int find_data(opening* c) {
     const luks_header* hdr = c->hdr;
     uint64_t room, len;
@@ -274,7 +280,7 @@ static int find_data(opening* c) {
     return EXIT_OK;
 }
 
-// from the key file, or from whoever sits there
+// Gets the passphrase from the key file or the user.
 static int get_passphrase(const open_opts* o, uint8_t* pass, size_t* len) {
     char prompt[128];
 
@@ -296,7 +302,7 @@ static int unlock(opening* c) {
 
     if (r == EXIT_OK) {
         r = luks_unlock(c->hdr, wl_reader_read, &c->hrd, pass, len, c->o.key_slot, c->key, &c->key_len, &slot);
-        luks_burn_stack(); // the KDF's and the AF merge's leftovers below this frame
+        luks_burn_stack(); // the KDF and AF merge have left data on the stack below this function
 
         if (r == LUKS_ERR_NOKEY) {
             fprintf(stderr, "winluks: no key available with this passphrase\n");
@@ -311,7 +317,7 @@ static int unlock(opening* c) {
         }
     }
 
-    luks_secure_free(pass, MAX_KEYFILE); // (which wipes it)
+    luks_secure_free(pass, MAX_KEYFILE); // this also wipes it
 
     return r;
 }
@@ -349,10 +355,10 @@ static void explain_refusal(const opening* c, DWORD err) {
             else
                 fprintf(stderr, "winluks: the driver didn't find the LUKS header it was told about\n");
             break;
-        case ERROR_MEDIA_CHANGED:   // STATUS_MEDIA_CHANGED: the name now leads to another device
+        case ERROR_MEDIA_CHANGED:   // STATUS_MEDIA_CHANGED: the name now refers to a different device
             fprintf(stderr, "winluks: %ls changed while it was being opened (a disk added or removed?): try again\n", c->nt_path);
             break;
-        case ERROR_NOT_READY:       // STATUS_POWER_STATE_INVALID among others
+        case ERROR_NOT_READY:       // includes STATUS_POWER_STATE_INVALID
             if (wl_hibernation_on())
                 cli_hibernation_message();
             else
@@ -368,7 +374,7 @@ static void explain_refusal(const opening* c, DWORD err) {
     }
 }
 
-// has the driver open the container; the key is wiped, whatever comes of it
+// Tells the driver to open the container. The key is wiped whether this succeeds or not.
 static int ask_driver(opening* c, winluks_open_reply* reply) {
     const luks_header* hdr = c->hdr;
     winluks_open_request* req;
@@ -436,7 +442,8 @@ static void print_opened(const open_opts* o, const winluks_open_reply* reply, WC
         printf("opened %ls as %ls (volume %u)\n", o->device, nt_device, reply->volume_number);
 }
 
-// The open volume gets its letter. Without the one that was asked for, it's closed again.
+// Assigns a drive letter to the open volume. If the user asked for a specific one and it's not
+// available, closes the volume again.
 static int show_volume(const opening* c, const winluks_open_reply* reply) {
     WCHAR letter = 0, fsname[MAX_PATH + 1] = L"";
     int r = assign_letter((const WCHAR*)reply->device_name, &c->o, &letter);
@@ -457,7 +464,7 @@ static int show_volume(const opening* c, const winluks_open_reply* reply) {
 
         wl_notify_shell(letter, true);
 
-        // mounting happens on first access: find out what's there
+        // Volumes get mounted when first accessed, so find out what's on it.
         if (!GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, fsname, MAX_PATH + 1))
             fsname[0] = 0;
     }
@@ -488,7 +495,7 @@ static int run_open(opening* c) {
     if (r || c->o.test_only)
         return r;
 
-    // the driver opens the device itself (and locks it); let go of ours
+    // close our handle, as the driver opens and locks the device itself
     close_device(c);
 
     r = ask_driver(c, &reply);
@@ -510,7 +517,7 @@ int cmd_open(int argc, WCHAR** argv) {
         return EXIT_ERROR;
     }
 
-    // the driver's rule too; see check_device
+    // the driver checks this as well, see check_device
     if (!c.o.test_only && !_wgetenv(L"WINLUKS_TEST_SKIP_POWER_CHECK") && wl_hibernation_on()) {
         cli_hibernation_message();
         return EXIT_ERROR;

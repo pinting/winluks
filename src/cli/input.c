@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (C) 2026 Dénes Tornyi */
 
-/* Passphrase and key-file input handling. */
+/* Reading passphrases and key files. */
 
 #include "cli.h"
 #include <stdio.h>
@@ -19,7 +19,8 @@ static bool stdin_is_console(void) {
     return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
 }
 
-// Reads a passphrase with echo off (console) or one line from a pipe. UTF-8, no newline.
+// Reads a passphrase as UTF-8 without the newline. This is either from the console with echo turned
+// off, or one line from a pipe.
 int cli_read_passphrase(const char* prompt, uint8_t* out, size_t* outlen) {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
 
@@ -55,7 +56,7 @@ int cli_read_passphrase(const char* prompt, uint8_t* out, size_t* outlen) {
         *outlen = (size_t)n;
         return 0;
     } else {
-        // non-interactive: everything up to the first newline (as cryptsetup does)
+        // This isn't a console, so read everything up to the first newline, as cryptsetup does.
         size_t n = 0;
         DWORD got;
         uint8_t c;
@@ -76,7 +77,8 @@ int cli_read_passphrase(const char* prompt, uint8_t* out, size_t* outlen) {
     }
 }
 
-// Key file: raw bytes, newlines included (cryptsetup semantics); "-" is stdin.
+// Reads a key file. As in cryptsetup these are raw bytes including any newlines, and "-" means
+// stdin.
 int cli_read_keyfile(const WCHAR* path, uint64_t offset, uint64_t size, uint8_t* out, size_t* outlen) {
     HANDLE h;
     size_t n = 0;
