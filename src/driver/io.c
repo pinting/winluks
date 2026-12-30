@@ -1769,7 +1769,9 @@ static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
 
 // If a direct open has any of these, it's a program using the raw volume.
 #define DATA_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)
-#define WL_DATA_OPEN 0x574c4430   // FsContext2 of its file object
+// FsContext2 of the file objects that were opened directly, with and without this access
+#define WL_DATA_OPEN 0x574c4430
+#define WL_OPEN 0x574c4431
 
 NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -1793,9 +1795,12 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
             /* A program wants to read or write the raw volume, while Windows' own opens only ask
              * for attributes. Mark this in the file object, which belongs to us rather than a
              * filesystem, and count it until its cleanup. */
-            if (sc && IrpSp->FileObject && (sc->DesiredAccess & DATA_ACCESS)) {
-                IrpSp->FileObject->FsContext2 = (PVOID)WL_DATA_OPEN;
-                InterlockedIncrement(&vol->data_opens);
+            if (IrpSp->FileObject) {
+                bool data = sc && (sc->DesiredAccess & DATA_ACCESS);
+
+                IrpSp->FileObject->FsContext2 = (PVOID)(ULONG_PTR)(data ? WL_DATA_OPEN : WL_OPEN);
+                if (data)
+                    InterlockedIncrement(&vol->data_opens);
             }
 
             if (vol->state != WINLUKS_STATE_ACTIVE && n <= 64)
@@ -1805,12 +1810,18 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
         }
 
         case IRP_MJ_CLEANUP: {
-            LONG n = InterlockedDecrement(&vol->direct_opens);
+            /* A filesystem that creates a stream file object while mounting causes a cleanup
+             * without there ever having been an open, so only count those that we've marked. */
+            ULONG_PTR mark = IrpSp->FileObject ? (ULONG_PTR)IrpSp->FileObject->FsContext2 : 0;
+            LONG n;
 
-            if (IrpSp->FileObject && IrpSp->FileObject->FsContext2 == (PVOID)WL_DATA_OPEN) {
-                IrpSp->FileObject->FsContext2 = NULL;
+            if (mark != WL_DATA_OPEN && mark != WL_OPEN)
+                return wl_complete(Irp, STATUS_SUCCESS, 0);
+
+            IrpSp->FileObject->FsContext2 = NULL;
+            n = InterlockedDecrement(&vol->direct_opens);
+            if (mark == WL_DATA_OPEN)
                 InterlockedDecrement(&vol->data_opens);
-            }
 
             if (vol->state != WINLUKS_STATE_ACTIVE && n < 64)
                 LOG("volume %lu: direct handle closed by process %Iu (%ld open)\n", vol->number, (ULONG_PTR)PsGetCurrentProcessId(), n);
