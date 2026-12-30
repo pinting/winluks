@@ -45,7 +45,9 @@ if defined ELEVATED pause
 exit /b %RC%
 
 :install
-set "INSTALL_DIR=%SystemDrive%\opt\bin"
+set "ROOT_DIR=%SystemDrive%\opt\volume-drivers"
+set "INSTALL_DIR=%ROOT_DIR%\winluks"
+set "BIN_DIR=%INSTALL_DIR%\bin"
 set "TASK_NAME=WinLuksTray"
 
 for %%F in (winluks.sys winluks.exe winlukstray.exe uninstall.bat) do (
@@ -62,8 +64,10 @@ call :ask_removable %DEFAULT_REMOVABLE%
 call :test_signing || exit /b 1
 
 echo Installing WinLUKS to %INSTALL_DIR%...
-if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
-call :lock_dir "%INSTALL_DIR%" || exit /b 1
+if not exist "%ROOT_DIR%" mkdir "%ROOT_DIR%"
+call :lock_dir "%ROOT_DIR%" || exit /b 1
+if not exist "%BIN_DIR%" mkdir "%BIN_DIR%"
+if not exist "%BIN_DIR%" exit /b 1
 
 rem Close the tray program, and wait until its file can be replaced, as taskkill doesn't wait for
 rem this.
@@ -74,23 +78,13 @@ for /L %%i in (1,1,20) do (
 )
 :tray_gone
 
+for %%F in (winluks.exe winlukstray.exe) do call :copy_retry "%SRC_DIR%%%F" "%BIN_DIR%\%%F" || exit /b 1
 if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
-    call :copy_retry "%SRC_DIR%winluks.exe" "%INSTALL_DIR%\winluks.exe" || exit /b 1
-    call :copy_retry "%SRC_DIR%winlukstray.exe" "%INSTALL_DIR%\winlukstray.exe" || exit /b 1
+    for %%F in (winluks.sys uninstall.bat) do call :copy_retry "%SRC_DIR%%%F" "%INSTALL_DIR%\%%F" || exit /b 1
 )
-call :copy_retry "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winluks.bat" || exit /b 1
 
 echo Installing WinLUKS driver...
 call :install_driver || exit /b 1
-
-echo Checking system PATH...
-powershell -NoProfile -Command ^
-    "$dir = $env:INSTALL_DIR.TrimEnd('\');" ^
-    "$cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');" ^
-    "$parts = @(); if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' } };" ^
-    "$exists = $false; foreach ($p in $parts) { if ($p.TrimEnd('\') -ieq $dir) { $exists = $true; break } };" ^
-    "if (-not $exists) { [Environment]::SetEnvironmentVariable('Path', (($parts + $dir) -join ';'), 'Machine'); Write-Host ('Added ' + $dir + ' to system PATH.') } else { Write-Host ($dir + ' is already in system PATH.') }"
-if errorlevel 1 exit /b 1
 
 echo Setting up the start of winlukstray.exe at every logon...
 rem The task is made anew each time, as an old one can have settings that keep the tray from starting. By
@@ -98,7 +92,7 @@ rem default tasks don't start on battery, and end after three days or when the l
 rem The group (Users) makes it start for whoever logs on, and as administrator for those who are one.
 powershell -NoProfile -Command ^
     "$ErrorActionPreference = 'Stop';" ^
-    "$action = New-ScheduledTaskAction -Execute ([char]34 + (Join-Path $env:INSTALL_DIR 'winlukstray.exe') + [char]34);" ^
+    "$action = New-ScheduledTaskAction -Execute ([char]34 + (Join-Path $env:BIN_DIR 'winlukstray.exe') + [char]34);" ^
     "$user = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Highest;" ^
     "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Priority 5;" ^
     "[void](Register-ScheduledTask -Force -TaskName $env:TASK_NAME -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Principal $user -Settings $settings)"
@@ -107,11 +101,37 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not defined RESTART powershell -NoProfile -Command "Start-Process -FilePath (Join-Path $env:INSTALL_DIR 'winlukstray.exe')" >nul 2>&1
+call :remove_old
+echo Checking system PATH...
+rem Other programs' entries stay as they are, such as those with %%SystemRoot%% in them. Deleting a variable
+rem that doesn't exist only tells the running programs about the change.
+powershell -NoProfile -Command ^
+    "$ErrorActionPreference = 'Stop'; $dir = $env:BIN_DIR;" ^
+    "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true);" ^
+    "$cur = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); if (-not $cur) { throw 'the system PATH is empty' };" ^
+    "$parts = @($cur -split ';' | Where-Object { $_ -ne '' });" ^
+    "$new = $parts; if (-not (Test-Path -LiteralPath $env:OLD_DIR)) { $new = @($new | Where-Object { $_.TrimEnd('\') -ine $env:OLD_DIR }) };" ^
+    "if (@($new | ForEach-Object { $_.TrimEnd('\') }) -notcontains $dir) { $new = $new + $dir };" ^
+    "if (Compare-Object $parts $new) { $key.SetValue('Path', ($new -join ';'), 'ExpandString'); [Environment]::SetEnvironmentVariable('VolumeDriversPath', $null, 'Machine'); Write-Host 'Changed the system PATH.' }"
+if errorlevel 1 exit /b 1
+
+if not defined RESTART powershell -NoProfile -Command "Start-Process -FilePath (Join-Path $env:BIN_DIR 'winlukstray.exe')" >nul 2>&1
 call :check_hibernation "WinLUKS opens no containers"
-echo WinLUKS installation complete. Uninstaller saved to %INSTALL_DIR%\uninstall-winluks.bat
+echo WinLUKS installation complete. To remove it: %INSTALL_DIR%\uninstall.bat
 if defined STILL_LOADED echo The old driver is still in use. Restart Windows to load the new one.
 if defined RESTART echo Restart Windows before opening containers.
+exit /b 0
+
+rem Versions before this one were installed in C:\opt\bin, all drivers together.
+:remove_old
+set "OLD_DIR=%SystemDrive%\opt\bin"
+for %%F in (winluks.sys winluks.exe winlukstray.exe uninstall-winluks.bat) do if exist "%OLD_DIR%\%%F" (
+    del /F /Q "%OLD_DIR%\%%F" >nul 2>&1
+    if exist "%OLD_DIR%\%%F" echo Warning: "%OLD_DIR%\%%F" is in use. Delete it, it's from an older version.
+)
+if not exist "%OLD_DIR%\uninstall-win*.bat" del /F /Q "%OLD_DIR%\uninstall-volume-drivers.bat" >nul 2>&1
+rem this only removes it if it's empty
+rmdir "%OLD_DIR%" >nul 2>&1
 exit /b 0
 
 rem Asks whether to set ALLOW_REMOVABLE to 1 or 0. %1 is the default.
@@ -192,8 +212,6 @@ rem old driver can't be unloaded before the next restart.
 :install_driver
 set "DRIVER=%SystemRoot%\System32\drivers\winluks.sys"
 set "STILL_LOADED="
-rem installers before this one put a copy there
-del /F /Q "%INSTALL_DIR%\winluks.sys" >nul 2>&1
 rem left over from an update while the old driver was in use
 del /F /Q "%DRIVER%.old-*" >nul 2>&1
 fc /b "%SRC_DIR%winluks.sys" "%DRIVER%" >nul 2>&1 && goto driver_copied
@@ -229,7 +247,7 @@ sc start winluks >nul
 rem 1056: it's already running
 if errorlevel 1 if not errorlevel 1056 goto start_failed
 if errorlevel 1057 goto start_failed
-"%INSTALL_DIR%\winluks.exe" version
+"%BIN_DIR%\winluks.exe" version
 exit /b
 
 :start_failed

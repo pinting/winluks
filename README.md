@@ -163,7 +163,7 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
 3. Turn off Secure Boot in the firmware settings. It doesn't allow test signing.
 4. Turn off hibernation and Fast Startup with `powercfg /h off`.
 5. If Microsoft Defender quarantines the files, exclude them (PowerShell):
-   `Add-MpPreference -ExclusionPath C:\opt\bin`
+   `Add-MpPreference -ExclusionPath C:\opt\volume-drivers,C:\Windows\System32\drivers\winluks.sys`
 6. Run `install.bat`.
 
    ```
@@ -174,17 +174,18 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
    or keeps what is already set. To change this later, run it again with the flag. It also turns on test
    signing. If that wasn't on yet, restart Windows when it asks you to.
 
-   The files go to `C:\opt\bin`, which is added to the system `PATH`. Only administrators can change this
-   folder because the tray icon runs from it as administrator. The installer stops if it finds a file there
-   that an administrator didn't put there.
+   The files go to `C:\opt\volume-drivers\winluks`. Its `bin` folder with `winluks.exe` and
+   `winlukstray.exe` is added to the system `PATH`. Only administrators can change these folders because
+   the tray icon runs from there as administrator. The installer stops if it finds a file in
+   `C:\opt\volume-drivers` that an administrator didn't put there.
 7. Click the lock icon in the system tray and pick a drive or use `winluks open` from an elevated prompt.
    Windows 11 hides new icons behind the arrow (^). Drag it to the taskbar to keep it visible.
 
 For containers with ext4 or Btrfs, install [WinExt4](https://github.com/pinting/winext4) or
 [WinBtrfsFork](https://github.com/pinting/winbtrfsfork) as well.
 
-To uninstall, run `winluks close --all` and then `C:\opt\bin\uninstall-winluks.bat`. Once no test-signed
-driver is installed, turn test signing off with `bcdedit /set testsigning off`.
+To uninstall, run `winluks close --all` and then `C:\opt\volume-drivers\winluks\uninstall.bat`. Once no
+test-signed driver is installed, turn test signing off with `bcdedit /set testsigning off`.
 
 ## Licence
 

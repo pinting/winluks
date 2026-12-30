@@ -19,19 +19,20 @@
 #define MIN_MEMORY          (64 * 1024)
 #define MIN_TIME            4
 
+#define PROGRAMS_DIR        L"\\opt\\volume-drivers\\"   // on the drive with Windows, see install.bat
+
 typedef struct {
     const WCHAR* name;
     size_t max_label;       // in bytes for the Linux ones and characters for the others
-    const WCHAR* program;   // or NULL for Windows' own format
-    bool in_system32;       // or else it's next to winluks.exe
+    const WCHAR* program;   // in PROGRAMS_DIR, or NULL for Windows' own format
 } filesystem;
 
 static const filesystem filesystems[] = {
-    { L"ext4", 16, L"mkext4.exe", false },
-    { L"btrfs", 47, L"mkbtrfs.exe", true },
-    { L"ntfs", 32, NULL, true },
-    { L"exfat", 11, NULL, true },
-    { L"fat32", 11, NULL, true },
+    { L"ext4", 16, L"winext4\\bin\\mkext4.exe" },
+    { L"btrfs", 47, L"winbtrfs\\bin\\mkbtrfs.exe" },
+    { L"ntfs", 32, NULL },
+    { L"exfat", 11, NULL },
+    { L"fat32", 11, NULL },
 };
 
 typedef struct {
@@ -104,23 +105,14 @@ static bool parse_options(int argc, WCHAR** argv, format_opts* o) {
 
 // Finds the format program. This only looks where the installers put it, as we run as administrator.
 static bool find_program(const filesystem* fs, WCHAR* path) {
-    const WCHAR* name = fs->program ? fs->program : L"format.com";
-    WCHAR* end;
+    const WCHAR* name = fs->program ? fs->program : L"\\format.com";
+    const UINT n = fs->program ? GetSystemWindowsDirectoryW(path, MAX_PATH) : GetSystemDirectoryW(path, MAX_PATH);
 
-    if (fs->in_system32) {
-        const UINT n = GetSystemDirectoryW(path, MAX_PATH);
+    if (n == 0 || n + wcslen(PROGRAMS_DIR) + wcslen(name) >= MAX_PATH)
+        return false;
 
-        if (n == 0 || n + 1 + wcslen(name) >= MAX_PATH)
-            return false;
-        wcscat(path, L"\\");
-    } else {
-        const DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
-
-        end = n > 0 && n < MAX_PATH ? wcsrchr(path, L'\\') : NULL;
-        if (!end || (size_t)(end + 1 - path) + wcslen(name) >= MAX_PATH)
-            return false;
-        end[1] = 0;
-    }
+    if (fs->program)
+        wcscpy(path + 2, PROGRAMS_DIR); // after the drive letter
 
     wcscat(path, name);
 
