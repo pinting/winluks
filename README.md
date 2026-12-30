@@ -61,8 +61,6 @@ Passphrases and key slots can only be changed with cryptsetup.
 From an elevated prompt:
 
 ```
-winluks install [winluks.sys]        install the driver (demand start)
-    --allow-removable                allow containers on USB and other removable disks (refused without it)
 winluks list [--json]                disks and partitions, marking LUKS containers
 winluks dump <device>                header details
 winluks open <device> [options]      unlock
@@ -85,7 +83,6 @@ winluks close <X:|UUID|N|device> [--force]
 winluks close --all [--force]
 winluks status [--json]              open volumes, ciphers, I/O counters
 winluks version [--json]
-winluks uninstall
 ```
 
 `<device>` can be `diskNpM` or `diskN` (as `winluks list` shows them), `\\.\PhysicalDriveN`,
@@ -100,7 +97,7 @@ it anyway.
 ```
 C:\> winluks format disk1p1 --fs ext4 --label Backup
 disk1p1, 931.5 GiB, holds nothing that Windows recognizes.
-EVERYTHING ON IT WILL BE LOST. Type YES to go on: YES
+EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: YES
 New passphrase:
 The same again:
 ```
