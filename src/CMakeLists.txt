@@ -49,6 +49,7 @@ set(ARGON2_SRC lib/argon2/argon2.c lib/argon2/core.c lib/argon2/encoding.c lib/a
 
 add_library(luks STATIC
     lib/luks_af.c
+    lib/luks_create.c
     lib/luks_hash.c
     lib/luks_header.c
     lib/luks_json.c
@@ -71,6 +72,8 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/cli/main.c)
         cli/cmd_info.c
         cli/cmd_open.c
         cli/cmd_close.c
+        cli/cmd_format.c
+        cli/target.c
         cli/cmd_service.c
         cli/winapi_driver.c
         cli/winapi_reader.c
@@ -82,7 +85,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/cli/main.c)
     target_compile_definitions(winluks-cli PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     target_compile_options(winluks-cli PRIVATE -Wall -Wextra -Wno-unused-parameter -municode)
     target_link_options(winluks-cli PRIVATE -municode -static -static-libgcc)
-    target_link_libraries(winluks-cli luks setupapi advapi32 user32 shell32 powrprof)
+    target_link_libraries(winluks-cli luks setupapi advapi32 user32 shell32 powrprof bcrypt)
 endif()
 
 # --------------------------------------

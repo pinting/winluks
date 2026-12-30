@@ -28,6 +28,14 @@ void cli_usage(void) {
             "      --json                            machine-readable JSON output\n"
             "  winluks close <X:|UUID|N|device> [--force]   lock a container (--force: even with open files)\n"
             "  winluks close --all [--force]\n"
+            "  winluks format <device> [options]     create a LUKS2 container, DESTROYS what's on the device\n"
+            "      --fs ext4|btrfs|ntfs|exfat|fat32  open it and create this file system in it\n"
+            "      --label NAME                      name of the container and the file system\n"
+            "      --letter X                        drive letter for --fs\n"
+            "      --key-file F                      use the contents of file F instead of a passphrase\n"
+            "      --keyfile-offset N, --keyfile-size N\n"
+            "      --sector-size N                   encryption sector size, 512 to 4096 (default: fits the disk)\n"
+            "      --yes                             don't ask before overwriting the device\n"
             "  winluks install [winluks.sys] [--allow-removable]\n"
             "                                        install the driver (demand start); USB and removable disks are\n"
             "                                        refused unless it's installed with --allow-removable\n"
@@ -65,6 +73,8 @@ int wmain(int argc, WCHAR** argv) {
         return cmd_dump(argc, argv);
     if (!wcscmp(cmd, L"open"))
         return cmd_open(argc, argv);
+    if (!wcscmp(cmd, L"format"))
+        return cmd_format(argc, argv);
     if (!wcscmp(cmd, L"close"))
         return cmd_close(argc, argv);
     if (!wcscmp(cmd, L"install"))

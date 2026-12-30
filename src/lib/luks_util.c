@@ -121,6 +121,27 @@ static int hexval(char c) {
     return -1;
 }
 
+void luks_base64_encode(const uint8_t* in, size_t len, char* out) {
+    static const char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i;
+
+    for (i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16;
+
+        if (i + 1 < len)
+            v |= (uint32_t)in[i + 1] << 8;
+        if (i + 2 < len)
+            v |= in[i + 2];
+
+        *out++ = chars[v >> 18];
+        *out++ = chars[(v >> 12) & 63];
+        *out++ = i + 1 < len ? chars[(v >> 6) & 63] : '=';
+        *out++ = i + 2 < len ? chars[v & 63] : '=';
+    }
+
+    *out = 0;
+}
+
 bool luks_parse_uuid(const char* s, uint8_t* uuid) {
     unsigned int i, j = 0;
 

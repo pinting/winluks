@@ -42,6 +42,21 @@ int cli_load_header(const WCHAR* devarg, const WCHAR* header_file, WCHAR* nt_pat
 int cli_read_passphrase(const char* prompt, uint8_t* out, size_t* outlen);
 int cli_read_keyfile(const WCHAR* path, uint64_t offset, uint64_t size, uint8_t* out, size_t* outlen);
 
+/* cmd_open.c */
+typedef struct {
+    const WCHAR* name;          // for messages
+    const WCHAR* nt_path;
+    WCHAR letter;               // or 0 for any
+    const uint8_t* key;
+    uint32_t key_len;
+    // Puts a filesystem on the volume before anybody else gets to know about it. Returns an exit code.
+    int (*fill)(WCHAR letter, void* ctx);
+    void* ctx;
+} cli_new_container;
+
+// Opens a container that has just been created.
+int cli_open_new(const cli_new_container* n);
+
 /* Commands */
 int cmd_version(int argc, WCHAR** argv);
 int cmd_log(void);
@@ -49,6 +64,7 @@ int cmd_list(int argc, WCHAR** argv);
 int cmd_status(int argc, WCHAR** argv);
 int cmd_dump(int argc, WCHAR** argv);
 int cmd_open(int argc, WCHAR** argv);
+int cmd_format(int argc, WCHAR** argv);
 int cmd_close(int argc, WCHAR** argv);
 int cmd_install(int argc, WCHAR** argv);
 int cmd_uninstall(void);

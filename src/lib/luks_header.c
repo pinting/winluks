@@ -974,7 +974,7 @@ int luks_read_header(luks_read_fn rd, void* ctx, uint64_t device_size, luks_head
  * Unlocking
  * ------------------------------------------------------------------------ */
 
-static int run_kdf(const luks_kdf* kdf, const uint8_t* pass, size_t passlen, uint8_t* out, size_t outlen) {
+int luks_run_kdf(const luks_kdf* kdf, const uint8_t* pass, size_t passlen, uint8_t* out, size_t outlen) {
     if (kdf->type == LUKS_KDF_PBKDF2)
         return luks_pbkdf2(kdf->hash, pass, passlen, kdf->salt, kdf->salt_len, kdf->iterations, out, outlen);
     else if (kdf->type == LUKS_KDF_ARGON2I || kdf->type == LUKS_KDF_ARGON2ID) {
@@ -1062,7 +1062,7 @@ static int try_slot(const luks_header* hdr, const luks_keyslot* slot, luks_read_
         goto end;
     }
 
-    ret = run_kdf(&slot->kdf, pass, passlen, slot_key, slot->area_key_size);
+    ret = luks_run_kdf(&slot->kdf, pass, passlen, slot_key, slot->area_key_size);
     if (ret != LUKS_OK)
         goto end;
 

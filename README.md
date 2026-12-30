@@ -13,7 +13,7 @@
 >
 > **Under development!**
 
-WinLUKS is the Windows counterpart of `cryptsetup open`. It opens Linux LUKS1 and LUKS2 containers
+WinLUKS is the Windows counterpart of `cryptsetup`. It creates and opens Linux LUKS1 and LUKS2 containers
 as ordinary Windows volumes with NTFS, exFAT, FAT or any other file system Windows has a driver for.
 The same container opens on Linux and Windows.
 
@@ -55,7 +55,7 @@ holds the tests and the other drivers:
 * Partitions (GPT, MBR) and whole disks
 
 WinLUKS refuses other ciphers, dm-integrity, containers being re-encrypted and unknown requirements.
-Use cryptsetup to create containers or change key slots.
+Use cryptsetup to change key slots.
 
 ## Usage
 
@@ -75,6 +75,13 @@ winluks open <device> [options]      unlock
     --header F                       header backup to use instead of the one on the device
     --test-passphrase                check the passphrase, don't open
     --json                           machine-readable JSON output
+winluks format <device> [options]    create a LUKS2 container, destroys what is on the device
+    --fs ext4|btrfs|ntfs|exfat|fat32 open it and create this file system in it
+    --label NAME                     name of the container and the file system
+    --letter X                       drive letter for --fs
+    --key-file F [--keyfile-offset N] [--keyfile-size N]
+    --sector-size N                  encryption sector size, 512 to 4096 (default: fits the disk)
+    --yes                            don't ask before overwriting the device
 winluks close <X:|UUID|N|device> [--force]
 winluks close --all [--force]
 winluks status [--json]              open volumes, ciphers, I/O counters
@@ -88,6 +95,33 @@ scripts should use `UUID=` (or `PARTUUID=` with a detached header).
 
 `close` and Windows' "Safely remove" refuse while files on the volume are open. `close --force` closes
 it anyway.
+
+### Creating containers
+
+```
+C:\> winluks format disk1p1 --fs ext4 --label Backup
+disk1p1, 931.5 GiB, holds nothing that Windows recognizes.
+EVERYTHING ON IT WILL BE LOST. Type YES to go on: YES
+New passphrase:
+The same again:
+```
+
+This creates the container, opens it and formats the volume in it. Without `--fs` it only creates the
+container.
+
+* ext4 needs [WinExt4](https://github.com/pinting/winext4) and Btrfs needs
+  [WinBtrfsFork](https://github.com/pinting/winbtrfsfork). Windows itself formats the others.
+* The container is LUKS2 with AES-256 in xts-plain64 and Argon2id, like cryptsetup's default. Unlocking takes
+  about two seconds on the PC that created it and up to 1 GiB of memory. cryptsetup opens it and can add
+  more passphrases.
+* If the partition had a drive letter, the volume in the container gets it. Without `--fs` the letter is
+  removed so that Windows doesn't offer to format the partition.
+* It refuses the Windows volume, partitions that Windows needs to start, disks that still have
+  partitions and volumes with open files. It never closes them by force.
+* A partition of a Linux type that already has ext4 or Btrfs belongs to that driver. Delete it in Disk
+  Management and create a new one without formatting it.
+* On an SSD the whole partition is TRIMmed first. On a hard disk the old data stays readable until
+  something is written over it.
 
 Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 busy, 5 other error.
 

@@ -61,6 +61,8 @@ int luks_pbkdf2(int hash, const uint8_t* pwd, size_t pwdlen, const uint8_t* salt
 void luks_wipe(void* p, size_t len);
 int luks_ct_memcmp(const void* a, const void* b, size_t len);      // returns 0 if they're equal, in constant time
 int luks_base64_decode(const char* in, uint8_t* out, size_t outmax, size_t* outlen);
+// out has to have room for (len + 2) / 3 * 4 characters and the null
+void luks_base64_encode(const uint8_t* in, size_t len, char* out);
 // 36 characters, which don't have to be null-terminated
 bool luks_parse_uuid(const char* s, uint8_t* uuid);
 void luks_format_uuid(const uint8_t* uuid, char* out);              // 37 bytes including the null
@@ -73,7 +75,7 @@ void luks_secure_free(void* p, size_t len);
 /* ---- anti-forensic splitter ---- */
 
 int luks_af_merge(const uint8_t* src, uint8_t* dst, size_t key_size, uint32_t stripes, int hash);
-// Only used by the tests, and perhaps a luksFormat in the future. src is the key, dst has room for
+// src is the key, dst has room for
 // key_size * stripes bytes, and random contains the random data to use.
 int luks_af_split(const uint8_t* src, uint8_t* dst, size_t key_size, uint32_t stripes, int hash,
                   const uint8_t* random);
@@ -173,8 +175,41 @@ int luks_unlock(const luks_header* hdr, luks_read_fn rd, void* ctx, const uint8_
 // Checks a volume key against the digest in the header. Only used by the tests.
 int luks_verify_key(const luks_header* hdr, const uint8_t* key, uint32_t key_len);
 
+// Derives a key from a passphrase.
+int luks_run_kdf(const luks_kdf* kdf, const uint8_t* pass, size_t passlen, uint8_t* out, size_t outlen);
+
 // Parses a cipher specification such as "aes-xts-plain64". Returns false if we don't support it.
 bool luks_parse_cipher_spec(const char* spec, uint32_t* cipher, uint32_t* mode, bool* iv_32bit);
+
+/* ---- creating containers ---- */
+
+#define LUKS_NEW_KEY_SIZE       64                      // AES-256 in XTS mode
+#define LUKS_NEW_DATA_OFFSET    (16u * 1024 * 1024)     // the same as cryptsetup
+#define LUKS_NEW_MIN_SIZE       (32u * 1024 * 1024)
+
+// Everything that's needed for writing a new container. All of these return 0 on success. Offsets and lengths are
+// multiples of 4096.
+typedef struct {
+    void* ctx;
+    int (*write)(void* ctx, uint64_t offset, const void* data, size_t len);
+    int (*flush)(void* ctx);
+    int (*random)(void* out, size_t len);
+} luks_new_device;
+
+typedef struct {
+    char label[48];             // or empty
+    uint32_t sector_size;       // 512 to 4096
+    luks_kdf kdf;               // the salt gets chosen by luks_create
+    uint32_t digest_iterations; // for PBKDF2 with SHA-256, at least 1000
+} luks_new_options;
+
+// Creates a LUKS2 container with aes-xts-plain64, a random volume key and one passphrase. The volume key is
+// written to key, which has to be LUKS_MAX_KEY bytes.
+//
+// First this destroys any old headers and keyslots at the beginning of the device. The new header is written
+// last, so if this gets interrupted, the device isn't taken for a container.
+int luks_create(const luks_new_options* o, uint64_t device_size, const uint8_t* pass, size_t passlen,
+                const luks_new_device* dev, uint8_t* key);
 
 /* ---- JSON (exposed for tests) ---- */
 

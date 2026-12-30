@@ -175,6 +175,7 @@ typedef struct {
     uint8_t* key;
     uint32_t key_len;
     HANDLE ctl;
+    const cli_new_container* created; // for cli_open_new
 } opening;
 
 static void close_device(opening* c) {
@@ -459,6 +460,15 @@ static int show_volume(const opening* c, const winluks_open_reply* reply) {
         return r;
     }
 
+    if (c->created) {
+        if (letter)
+            r = c->created->fill(letter, c->created->ctx);
+        else {
+            fprintf(stderr, "winluks: without a drive letter no file system can be created in the container\n");
+            r = EXIT_ERROR;
+        }
+    }
+
     if (letter) {
         WCHAR root[4] = { letter, L':', L'\\', 0 };
 
@@ -471,7 +481,7 @@ static int show_volume(const opening* c, const winluks_open_reply* reply) {
 
     print_opened(&c->o, reply, letter, fsname);
 
-    return EXIT_OK;
+    return r;
 }
 
 static int run_open(opening* c) {
@@ -501,6 +511,44 @@ static int run_open(opening* c) {
     r = ask_driver(c, &reply);
 
     return r ? r : show_volume(c, &reply);
+}
+
+int cli_open_new(const cli_new_container* n) {
+    opening c = { .ctl = INVALID_HANDLE_VALUE, .created = n };
+    int r = EXIT_ERROR;
+
+    c.o.device = n->name;
+    c.o.letter = n->letter;
+    c.hdr = calloc(1, sizeof(luks_header));
+    c.key = luks_secure_alloc(LUKS_MAX_KEY);
+
+    if (c.hdr && c.key) {
+        memcpy(c.key, n->key, n->key_len);
+        c.key_len = n->key_len;
+        r = cli_load_header(n->nt_path, NULL, c.nt_path, &c.dev, &c.hrd, c.hdr);
+        c.have_dev = r == EXIT_OK;
+    }
+    if (!r)
+        r = check_device(&c);
+    if (!r)
+        r = find_data(&c);
+
+    close_device(&c);
+
+    if (!r) {
+        winluks_open_reply reply;
+
+        r = ask_driver(&c, &reply);
+        if (!r)
+            r = show_volume(&c, &reply);
+    }
+
+    luks_secure_free(c.key, LUKS_MAX_KEY);
+    if (c.ctl != INVALID_HANDLE_VALUE)
+        CloseHandle(c.ctl);
+    free(c.hdr);
+
+    return r;
 }
 
 int cmd_open(int argc, WCHAR** argv) {
