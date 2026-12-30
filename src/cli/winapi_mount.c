@@ -205,10 +205,17 @@ DWORD wl_mm_delete_point(const WCHAR* link) {
     return err;
 }
 
+WCHAR wl_drive_letter(WCHAR c) {
+    if (c >= L'a' && c <= L'z')
+        c -= L'a' - L'A';
+
+    return c >= L'A' && c <= L'Z' ? c : 0;
+}
+
 static bool is_drive_link(const WCHAR* s, WCHAR* letter) {
     // \DosDevices\X:
-    if (wcslen(s) == 14 && !_wcsnicmp(s, L"\\DosDevices\\", 12) && s[13] == L':' && iswalpha(s[12])) {
-        *letter = towupper(s[12]);
+    if (wcslen(s) == 14 && !_wcsnicmp(s, L"\\DosDevices\\", 12) && s[13] == L':' && wl_drive_letter(s[12])) {
+        *letter = wl_drive_letter(s[12]);
         return true;
     }
 

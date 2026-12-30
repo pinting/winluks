@@ -16,8 +16,8 @@ static winluks_volume_info* find_volume(winluks_list_reply* vols, const WCHAR* a
     uint8_t uuid[16];
     uint32_t i;
 
-    if (iswalpha(arg[0]) && (arg[1] == 0 || (arg[1] == L':' && (arg[2] == 0 || (arg[2] == L'\\' && arg[3] == 0))))) {
-        WCHAR letter = towupper(arg[0]);
+    if (wl_drive_letter(arg[0]) && (arg[1] == 0 || (arg[1] == L':' && (arg[2] == 0 || (arg[2] == L'\\' && arg[3] == 0))))) {
+        WCHAR letter = wl_drive_letter(arg[0]);
 
         for (i = 0; i < vols->returned; i++)
             if (wl_device_letter((const WCHAR*)vols->volumes[i].device_name, NULL, 0) == letter)

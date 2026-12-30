@@ -79,6 +79,9 @@ DWORD wl_mm_query_links(const WCHAR* devname, WCHAR*** links, size_t* n);
 void wl_mm_free_links(WCHAR** links, size_t n);
 DWORD wl_mm_create_point(const WCHAR* link, const WCHAR* devname);
 DWORD wl_mm_delete_point(const WCHAR* link);
+// Returns the drive letter that c stands for (L'A' to L'Z'), or 0. To iswalpha, letters such as e with
+// an accent are fine as well.
+WCHAR wl_drive_letter(WCHAR c);
 // Returns the drive letter of a device (L'A' to L'Z'), or 0. If volname isn't NULL it's set to
 // \\?\Volume{...}\.
 WCHAR wl_device_letter(const WCHAR* devname, WCHAR* volname, size_t chars);

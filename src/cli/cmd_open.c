@@ -136,10 +136,10 @@ static bool parse_options(int argc, WCHAR** argv, open_opts* o) {
         i++;
 
         if (!wcscmp(a, L"--letter")) {
-            if (!iswalpha(value[0]) || (value[1] && (value[1] != L':' || value[2])))
-                return false;
+            o->letter = wl_drive_letter(value[0]);
 
-            o->letter = towupper(value[0]);
+            if (!o->letter || (value[1] && (value[1] != L':' || value[2])))
+                return false;
         } else if (!wcscmp(a, L"--key-file"))
             o->key_file = value;
         else if (!wcscmp(a, L"--header"))
