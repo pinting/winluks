@@ -443,7 +443,7 @@ static int run_format(const format_opts* o, target* t, uint8_t* pass, uint8_t* k
     if (r)
         return r;
 
-    letter = t->letter;
+    letter = target_letter(t);
     target_close(t);
     remove_letter(letter);
     printf("created a LUKS2 container on %ls\n", o->device);

@@ -33,6 +33,9 @@ bool target_find(const WCHAR* name, WCHAR* nt_path, size_t chars);
 bool target_open(target* t, const char* program, const WCHAR* nt_path, const WCHAR* own_volumes);
 bool target_lock(target* t, const char* program);
 
+/* Returns the drive letter that the target has now, or 0. It can have changed since target_open. */
+WCHAR target_letter(const target* t);
+
 /* Asks the user whether to overwrite the device. */
 bool target_confirm(const target* t, const char* program, const WCHAR* name);
 

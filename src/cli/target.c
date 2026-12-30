@@ -433,6 +433,10 @@ bool target_open(target* t, const char* program, const WCHAR* nt_path, const WCH
     return true;
 }
 
+WCHAR target_letter(const target* t) {
+    return find_letter(t->h);
+}
+
 bool target_confirm(const target* t, const char* program, const WCHAR* name) {
     WCHAR answer[16] = L"";
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
