@@ -195,10 +195,8 @@ static int create_filesystem(WCHAR letter, void* ctx) {
     // check_label makes sure that the label has no quotation marks
     if (!o->fs->program)
         n = _snwprintf(command, ARRAYSIZE(command), L"\"%ls\" %lc: /FS:%ls /V:\"%ls\" /Q /Y", path, letter, o->fs->name, label);
-    else if (!o->fs->in_system32)
-        n = _snwprintf(command, ARRAYSIZE(command), L"\"%ls\" %lc: --yes --label \"%ls\"", path, letter, label);
     else
-        n = _snwprintf(command, ARRAYSIZE(command), label[0] ? L"\"%ls\" %lc: \"%ls\" /yes" : L"\"%ls\" %lc: /yes", path, letter, label);
+        n = _snwprintf(command, ARRAYSIZE(command), L"\"%ls\" %lc: --yes --label \"%ls\"", path, letter, label);
 
     if (n < 0 || (size_t)n >= ARRAYSIZE(command))
         return EXIT_ERROR;
