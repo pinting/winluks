@@ -96,7 +96,7 @@ it anyway.
 
 ```
 C:\> winluks format disk1p1 --fs ext4 --label Backup
-disk1p1, 931.5 GiB, holds nothing that Windows recognizes.
+disk1p1, 931.5 GiB, holds data that Windows doesn't recognize.
 EVERYTHING ON IT WILL BE LOST. Type yes in uppercase to go on: YES
 New passphrase:
 The same again:
@@ -178,6 +178,7 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
    folder because the tray icon runs from it as administrator. The installer stops if it finds a file there
    that an administrator didn't put there.
 7. Click the lock icon in the system tray and pick a drive or use `winluks open` from an elevated prompt.
+   Windows 11 hides new icons behind the arrow (^). Drag it to the taskbar to keep it visible.
 
 For containers with ext4 or Btrfs, install [WinExt4](https://github.com/pinting/winext4) or
 [WinBtrfsFork](https://github.com/pinting/winbtrfsfork) as well.

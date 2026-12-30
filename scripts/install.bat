@@ -92,21 +92,20 @@ powershell -NoProfile -Command ^
     "if (-not $exists) { [Environment]::SetEnvironmentVariable('Path', (($parts + $dir) -join ';'), 'Machine'); Write-Host ('Added ' + $dir + ' to system PATH.') } else { Write-Host ($dir + ' is already in system PATH.') }"
 if errorlevel 1 exit /b 1
 
-echo Checking logon auto-start for winlukstray.exe...
-schtasks /Query /TN "%TASK_NAME%" >nul 2>&1
-if errorlevel 1 (
-    schtasks /Create /TN "%TASK_NAME%" /SC ONLOGON /RL HIGHEST /TR "\"%INSTALL_DIR%\winlukstray.exe\"" >nul || exit /b 1
-    echo Added %TASK_NAME% auto-start task on logon.
-) else (
-    echo %TASK_NAME% auto-start task already exists.
-)
-rem By default, tasks created by schtasks don't start on battery, and end after three days or when
-rem the laptop is unplugged.
+echo Setting up the start of winlukstray.exe at every logon...
+rem The task is made anew each time, as an old one can have settings that keep the tray from starting. By
+rem default tasks don't start on battery, and end after three days or when the laptop is unplugged.
+rem The group (Users) makes it start for whoever logs on, and as administrator for those who are one.
 powershell -NoProfile -Command ^
-    "$t = Get-ScheduledTask -TaskName $env:TASK_NAME -ErrorAction Stop;" ^
-    "$t.Settings.DisallowStartIfOnBatteries = $false; $t.Settings.StopIfGoingOnBatteries = $false; $t.Settings.ExecutionTimeLimit = 'PT0S';" ^
-    "[void](Set-ScheduledTask -InputObject $t -ErrorAction Stop)"
-if errorlevel 1 echo Warning: the tray ends when this computer runs on battery.
+    "$ErrorActionPreference = 'Stop';" ^
+    "$action = New-ScheduledTaskAction -Execute ([char]34 + (Join-Path $env:INSTALL_DIR 'winlukstray.exe') + [char]34);" ^
+    "$user = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Highest;" ^
+    "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Priority 5;" ^
+    "[void](Register-ScheduledTask -Force -TaskName $env:TASK_NAME -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Principal $user -Settings $settings)"
+if errorlevel 1 (
+    echo Error: the tray program would not start at logon.
+    exit /b 1
+)
 
 if not defined RESTART powershell -NoProfile -Command "Start-Process -FilePath (Join-Path $env:INSTALL_DIR 'winlukstray.exe')" >nul 2>&1
 call :check_hibernation "WinLUKS opens no containers"
