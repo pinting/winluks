@@ -20,12 +20,35 @@ echo Stopping winlukstray.exe...
 taskkill /F /IM winlukstray.exe >nul 2>&1
 
 rem Remove the driver before anything else, as this fails if there's a container open.
-if exist "%INSTALL_DIR%\winluks.exe" (
-    echo Uninstalling WinLUKS driver...
-    "%INSTALL_DIR%\winluks.exe" uninstall || goto refused
-) else (
-    sc stop WinLUKS >nul 2>&1
-    sc delete WinLUKS >nul 2>&1
+echo Uninstalling WinLUKS driver...
+set "DRIVER=%SystemRoot%\System32\drivers\winluks.sys"
+sc query winluks >nul 2>&1
+if errorlevel 1 goto no_service
+sc stop winluks >nul 2>&1
+set "RC=%errorlevel%"
+rem 1052: the driver can't be stopped, as there are open volumes
+if "%RC%"=="1052" (
+    echo Containers are still open. Close them first: winluks close --all
+    goto refused
+)
+rem 1061: it's being stopped already, 1062: it isn't running
+if not "%RC%"=="0" if not "%RC%"=="1061" if not "%RC%"=="1062" (
+    echo Error: Windows did not stop the driver, error %RC%.
+    goto refused
+)
+if not "%RC%"=="1062" call :wait_stopped
+sc delete winluks >nul
+if errorlevel 1 (
+    echo Error: Windows did not remove the driver.
+    goto refused
+)
+:no_service
+del /F /Q "%DRIVER%" "%DRIVER%.old-*" >nul 2>&1
+if exist "%DRIVER%" (
+    rem The file of a loaded driver can't be deleted, but it can be renamed.
+    ren "%DRIVER%" "winluks.sys.old-%RANDOM%%RANDOM%" >nul 2>&1
+    reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v WinLUKS /d "cmd /c del /F /Q \"%DRIVER%.old-*\"" /f >nul
+    echo The driver is still in use. It is gone after a restart.
 )
 
 echo Removing logon auto-start task...
@@ -36,6 +59,7 @@ if not errorlevel 1 (
 )
 
 echo Removing installed WinLUKS files from %INSTALL_DIR%...
+rem Older installers also put winluks.sys there.
 for %%F in (winluks.sys winluks.exe winlukstray.exe) do (
     if exist "%INSTALL_DIR%\%%F" del /F /Q "%INSTALL_DIR%\%%F" >nul 2>&1
 )
@@ -59,6 +83,14 @@ if /I not "%~f0"=="%INSTALL_DIR%\uninstall-winluks.bat" (
 rem The installed copy deletes itself. The goto ends the batch file, and the rest of the line has
 rem already been read.
 (goto) 2>nul & del /F /Q "%~f0" & ver >nul
+
+rem Waits up to 15 seconds until the driver has been unloaded.
+:wait_stopped
+for /L %%i in (1,1,15) do (
+    sc query winluks 2>nul | findstr /C:"STOPPED" >nul && exit /b 0
+    ping -n 2 127.0.0.1 >nul
+)
+exit /b 1
 
 :refused
 if exist "%INSTALL_DIR%\winlukstray.exe" powershell -NoProfile -Command "Start-Process -FilePath (Join-Path $env:INSTALL_DIR 'winlukstray.exe')" >nul 2>&1

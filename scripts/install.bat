@@ -59,8 +59,6 @@ rem defaults, used if the user presses Enter
 set "DEFAULT_REMOVABLE=0"
 call :reg_dword DEFAULT_REMOVABLE "HKLM\SYSTEM\CurrentControlSet\Services\winluks\Parameters" AllowRemovable
 call :ask_removable %DEFAULT_REMOVABLE%
-set "REMOVABLE_FLAG="
-if "%ALLOW_REMOVABLE%"=="1" set "REMOVABLE_FLAG=--allow-removable"
 call :test_signing || exit /b 1
 
 echo Installing WinLUKS to %INSTALL_DIR%...
@@ -77,21 +75,13 @@ for /L %%i in (1,1,20) do (
 :tray_gone
 
 if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
-    call :copy_retry "%SRC_DIR%winluks.sys" "%INSTALL_DIR%\winluks.sys" || exit /b 1
     call :copy_retry "%SRC_DIR%winluks.exe" "%INSTALL_DIR%\winluks.exe" || exit /b 1
     call :copy_retry "%SRC_DIR%winlukstray.exe" "%INSTALL_DIR%\winlukstray.exe" || exit /b 1
 )
 call :copy_retry "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winluks.bat" || exit /b 1
 
 echo Installing WinLUKS driver...
-"%INSTALL_DIR%\winluks.exe" install "%INSTALL_DIR%\winluks.sys" %REMOVABLE_FLAG%
-if errorlevel 1 (
-    rem if test signing only becomes active after a restart, the driver gets installed but can't be
-    rem started yet
-    if not defined RESTART exit /b 1
-    sc query WinLUKS >nul 2>&1 || exit /b 1
-    fc /b "%INSTALL_DIR%\winluks.sys" "%SystemRoot%\System32\drivers\winluks.sys" >nul 2>&1 || exit /b 1
-)
+call :install_driver || exit /b 1
 
 echo Checking system PATH...
 powershell -NoProfile -Command ^
@@ -121,6 +111,7 @@ if errorlevel 1 echo Warning: the tray ends when this computer runs on battery.
 if not defined RESTART powershell -NoProfile -Command "Start-Process -FilePath (Join-Path $env:INSTALL_DIR 'winlukstray.exe')" >nul 2>&1
 call :check_hibernation "WinLUKS opens no containers"
 echo WinLUKS installation complete. Uninstaller saved to %INSTALL_DIR%\uninstall-winluks.bat
+if defined STILL_LOADED echo The old driver is still in use. Restart Windows to load the new one.
 if defined RESTART echo Restart Windows before opening containers.
 exit /b 0
 
@@ -196,6 +187,65 @@ icacls "%LOCK_DIR%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(O
 rem make everything in it inherit these permissions, this fails harmlessly if it's empty
 icacls "%LOCK_DIR%\*" /reset /T /C /Q >nul 2>&1
 exit /b 0
+
+rem Copies the driver to System32\drivers, sets up its service and starts it. Sets STILL_LOADED if the
+rem old driver can't be unloaded before the next restart.
+:install_driver
+set "DRIVER=%SystemRoot%\System32\drivers\winluks.sys"
+set "STILL_LOADED="
+rem installers before this one put a copy there
+del /F /Q "%INSTALL_DIR%\winluks.sys" >nul 2>&1
+rem left over from an update while the old driver was in use
+del /F /Q "%DRIVER%.old-*" >nul 2>&1
+fc /b "%SRC_DIR%winluks.sys" "%DRIVER%" >nul 2>&1 && goto driver_copied
+rem This is refused while a container is open.
+sc stop winluks >nul 2>&1 && call :wait_stopped
+copy /Y "%SRC_DIR%winluks.sys" "%DRIVER%" >nul 2>&1 && goto driver_copied
+rem The file of a loaded driver can't be overwritten, but it can be renamed.
+set "OLD_NAME=winluks.sys.old-%RANDOM%%RANDOM%"
+ren "%DRIVER%" "%OLD_NAME%" >nul 2>&1
+copy /Y "%SRC_DIR%winluks.sys" "%DRIVER%" >nul
+if errorlevel 1 (
+    echo Error: could not copy winluks.sys to "%DRIVER%".
+    if not exist "%DRIVER%" ren "%SystemRoot%\System32\drivers\%OLD_NAME%" winluks.sys >nul 2>&1
+    exit /b 1
+)
+set "STILL_LOADED=1"
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v WinLUKS /d "cmd /c del /F /Q \"%DRIVER%.old-*\"" /f >nul
+:driver_copied
+set "SC_VERB=config"
+sc query winluks >nul 2>&1
+if errorlevel 1 set "SC_VERB=create"
+sc %SC_VERB% winluks type= kernel start= demand error= normal binPath= System32\drivers\winluks.sys DisplayName= "WinLUKS block-level LUKS decryption"
+if errorlevel 1 (
+    echo Error: could not set up the service of the driver. Restart Windows, then run install.bat again.
+    exit /b 1
+)
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\winluks\Parameters" /v AllowRemovable /t REG_DWORD /d %ALLOW_REMOVABLE% /f >nul || exit /b 1
+if "%ALLOW_REMOVABLE%"=="1" (echo Containers on USB and other removable disks: allowed) else echo Containers on USB and other removable disks: refused
+if defined STILL_LOADED exit /b 0
+rem Windows doesn't load the driver before test signing is active.
+if defined RESTART exit /b 0
+sc start winluks >nul
+rem 1056: it's already running
+if errorlevel 1 if not errorlevel 1056 goto start_failed
+if errorlevel 1057 goto start_failed
+"%INSTALL_DIR%\winluks.exe" version
+exit /b
+
+:start_failed
+echo Error: the driver was installed, but Windows did not start it.
+sc start winluks
+exit /b 1
+
+rem Waits up to 15 seconds until the driver has been unloaded. If something in Windows still uses a
+rem closed volume, it stays loaded until the next restart.
+:wait_stopped
+for /L %%i in (1,1,15) do (
+    sc query winluks 2>nul | findstr /C:"STOPPED" >nul && exit /b 0
+    ping -n 2 127.0.0.1 >nul
+)
+exit /b 1
 
 rem Copies a file, retrying for 10 seconds if the existing one is still in use, for instance by a
 rem process that's exiting or by a virus scanner.

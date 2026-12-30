@@ -36,10 +36,6 @@ void cli_usage(void) {
             "      --keyfile-offset N, --keyfile-size N\n"
             "      --sector-size N                   encryption sector size, 512 to 4096 (default: fits the disk)\n"
             "      --yes                             don't ask before overwriting the device\n"
-            "  winluks install [winluks.sys] [--allow-removable]\n"
-            "                                        install the driver (demand start); USB and removable disks are\n"
-            "                                        refused unless it's installed with --allow-removable\n"
-            "  winluks uninstall                     remove the driver\n"
             "  winluks version [--json] | log\n"
             "\n"
             "<device>: diskNpM (partition M of disk N), diskN (whole disk), \\\\.\\PhysicalDriveN,\n"
@@ -77,10 +73,6 @@ int wmain(int argc, WCHAR** argv) {
         return cmd_format(argc, argv);
     if (!wcscmp(cmd, L"close"))
         return cmd_close(argc, argv);
-    if (!wcscmp(cmd, L"install"))
-        return cmd_install(argc, argv);
-    if (!wcscmp(cmd, L"uninstall"))
-        return cmd_uninstall();
     if (!wcscmp(cmd, L"version"))
         return cmd_version(argc, argv);
     if (!wcscmp(cmd, L"log"))

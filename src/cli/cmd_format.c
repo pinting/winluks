@@ -145,7 +145,7 @@ static bool check_filesystem(const format_opts* o) {
     }
 
     if (!wl_service_installed()) {
-        fprintf(stderr, "winluks: the driver isn't installed (run \"winluks install\" as administrator)\n");
+        fprintf(stderr, "winluks: the driver isn't installed (run install.bat)\n");
         return false;
     }
 

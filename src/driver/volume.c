@@ -1196,7 +1196,7 @@ static void query_lower(wl_volume* vol) {
 }
 
 /* Containers on USB and removable disks can only be opened if the administrator has allowed this
- * during installation ("winluks install --allow-removable"). If a disk is pulled out while a
+ * during installation ("install.bat --allow-removable"). If a disk is pulled out while a
  * filesystem is mounted, anything not yet written is lost, and Windows itself doesn't handle
  * this well. */
 static bool removable_allowed(void) {

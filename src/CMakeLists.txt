@@ -74,7 +74,6 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/cli/main.c)
         cli/cmd_close.c
         cli/cmd_format.c
         cli/target.c
-        cli/cmd_service.c
         cli/winapi_driver.c
         cli/winapi_reader.c
         cli/winapi_device.c

@@ -66,5 +66,3 @@ int cmd_dump(int argc, WCHAR** argv);
 int cmd_open(int argc, WCHAR** argv);
 int cmd_format(int argc, WCHAR** argv);
 int cmd_close(int argc, WCHAR** argv);
-int cmd_install(int argc, WCHAR** argv);
-int cmd_uninstall(void);

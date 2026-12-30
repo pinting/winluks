@@ -36,7 +36,7 @@ void cli_removable_message(void) {
             "winluks: this is a USB or removable disk, and WinLUKS was installed not to open containers on those:\n"
             "pulling one out while it's open can lose data and crash Windows. To allow them all the same, install\n"
             "again with the option (as administrator); always close the container before unplugging the disk:\n"
-            "  install.bat --allow-removable      (or: winluks install --allow-removable)\n");
+            "  install.bat --allow-removable\n");
 }
 
 int cli_exit_code_for(DWORD err) {
@@ -158,7 +158,7 @@ int cli_need_control(HANDLE* ctl) {
 
     if (err != ERROR_SUCCESS) {
         if (err == ERROR_SERVICE_DOES_NOT_EXIST)
-            fprintf(stderr, "winluks: the driver isn't installed (run \"winluks install\" as administrator)\n");
+            fprintf(stderr, "winluks: the driver isn't installed (run install.bat)\n");
         else if (err == ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
             fprintf(stderr, "winluks: the driver is still unloading (stop pending); try again later\n");
         else

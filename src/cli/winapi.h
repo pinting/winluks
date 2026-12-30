@@ -28,8 +28,6 @@ DWORD wl_driver_log(HANDLE ctl, char** text, DWORD* len);
 
 // ---- service ----
 
-DWORD wl_service_install(const WCHAR* sys_path, bool allow_removable);
-DWORD wl_service_uninstall(void);
 DWORD wl_service_start(void);
 bool wl_service_installed(void);
 DWORD wl_service_state(void);       // SERVICE_RUNNING etc., or 0 if it isn't installed

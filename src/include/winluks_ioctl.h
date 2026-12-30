@@ -14,7 +14,7 @@
 #define WINLUKS_CONTROL_DEVICE      L"\\Device\\WinLuks"
 #define WINLUKS_CONTROL_LINK        L"\\DosDevices\\Global\\WinLuks"
 // REG_DWORD in the service's Parameters key. If this isn't 0, containers on USB and removable disks
-// can be opened. Set by "winluks install".
+// can be opened. Set by install.bat.
 #define WINLUKS_ALLOW_REMOVABLE "AllowRemovable"
 
 #define WINLUKS_CONTROL_WIN32       L"\\\\.\\WinLuks"
