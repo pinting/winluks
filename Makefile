@@ -17,8 +17,8 @@ CERT := build/test-signing
 .PHONY: all clean
 
 all:
-	cmake -G Ninja -S src -B $(BUILD) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_SYSTEM_NAME=Windows \
-		-DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres >/dev/null
+	cmake -G Ninja -S src -B $(BUILD) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/src/cmake/mingw64.cmake >/dev/null
 	cmake --build $(BUILD)
 	# Windows only loads a test-signed driver if test signing is enabled (bcdedit /set testsigning
 	# on).
