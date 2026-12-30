@@ -13,9 +13,8 @@
 >
 > **Under development!**
 
-WinLUKS is the Windows counterpart of `cryptsetup`. It creates and opens Linux LUKS1 and LUKS2 containers
-as ordinary Windows volumes with NTFS, exFAT, FAT or any other file system Windows has a driver for.
-The same container opens on Linux and Windows.
+WinLUKS is the Windows counterpart of `cryptsetup`. It creates LUKS containers and opens them as ordinary
+Windows volumes with any file system that Windows has a driver for.
 
 ```
 C:\> winluks list
@@ -31,8 +30,8 @@ C:\> winluks close E:
 closed volume 1
 ```
 
-The driver (`winluks.sys`) creates a volume device for each open container. Windows only loads it
-when a container is opened. It isn't a filter driver and has no part in booting.
+The driver creates a volume device for each open container. Windows only loads it when a container is
+opened. It isn't a filter driver and has no part in booting.
 
 **NTFS vs. LUKS + ext4 Samsung SSD 870 EVO 1TB SATA3**
 
@@ -46,7 +45,7 @@ holds the tests and the other drivers:
 * [WinExt4](https://github.com/pinting/winext4) (`ext4`) reads and writes ext2, ext3 and ext4. A complete rewrite based on [Ext4Fsd](https://github.com/bobranten/Ext4Fsd).
 * [WinBtrfsFork](https://github.com/pinting/winbtrfsfork) (`btrfs`) reads and writes Btrfs. A fork of Mark Harmstone's [WinBtrfs](https://github.com/maharmstone/btrfs).
 
-## Supported
+## Features
 
 * LUKS2 and LUKS1 with AES-128/192/256 in xts-plain64, xts-plain, cbc-essiv:sha256,
   cbc-plain64 or cbc-plain and sector sizes from 512 to 4096 bytes
@@ -55,7 +54,7 @@ holds the tests and the other drivers:
 * Partitions (GPT, MBR) and whole disks
 
 WinLUKS refuses other ciphers, dm-integrity, containers being re-encrypted and unknown requirements.
-Use cryptsetup to change key slots.
+Passphrases and key slots can only be changed with cryptsetup.
 
 ## Usage
 
@@ -90,8 +89,8 @@ winluks uninstall
 ```
 
 `<device>` can be `diskNpM` or `diskN` (as `winluks list` shows them), `\\.\PhysicalDriveN`,
-`UUID=<luks uuid>`, `PARTUUID=<GPT partition GUID>` or an NT device path. Disk numbers can change, so
-scripts should use `UUID=` (or `PARTUUID=` with a detached header).
+`UUID=<luks uuid>`, `PARTUUID=<GPT partition GUID>` or an NT device path. Scripts should use `UUID=` (or
+`PARTUUID=` with a detached header) because disk numbers can change.
 
 `close` and Windows' "Safely remove" refuse while files on the volume are open. `close --force` closes
 it anyway.
@@ -109,15 +108,15 @@ The same again:
 This creates the container, opens it and formats the volume in it. Without `--fs` it only creates the
 container.
 
-* ext4 needs [WinExt4](https://github.com/pinting/winext4) and Btrfs needs
-  [WinBtrfsFork](https://github.com/pinting/winbtrfsfork). Windows itself formats the others.
-* The container is LUKS2 with AES-256 in xts-plain64 and Argon2id, like cryptsetup's default. Unlocking takes
-  about two seconds on the PC that created it and up to 1 GiB of memory. cryptsetup opens it and can add
-  more passphrases.
+* `winluks` starts the format program of the file system: `mkext4` from
+  [WinExt4](https://github.com/pinting/winext4), `mkbtrfs` from
+  [WinBtrfsFork](https://github.com/pinting/winbtrfsfork) or Windows' own `format`.
+* The container is LUKS2 with AES-256 in xts-plain64 and Argon2id like cryptsetup's default. Unlocking
+  takes about two seconds on the PC that created it and up to 1 GiB of memory.
 * If the partition had a drive letter, the volume in the container gets it. Without `--fs` the letter is
   removed so that Windows doesn't offer to format the partition.
 * It refuses the Windows volume, partitions that Windows needs to start, disks that still have
-  partitions and volumes with open files. It never closes them by force.
+  partitions and volumes with open files.
 * A partition of a Linux type that already has ext4 or Btrfs belongs to that driver. Delete it in Disk
   Management and create a new one without formatting it.
 * On an SSD the whole partition is TRIMmed first. On a hard disk the old data stays readable until
@@ -129,34 +128,25 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 
 * The volume key is in kernel memory while a container is open. A crash dump taken during that time
   can contain it. Closing a container wipes the key and every copy the driver can reach.
-* `open` refuses containers on USB and other removable disks unless you allow them with
-  `--allow-removable` when installing. To change that later, run `install.bat` again with
-  `--allow-removable` or `--no-removable`. Pulling out a disk loses what isn't written yet. Always
-  close the container before you unplug the disk.
-* `open` refuses to run while hibernation is on. Turn off hibernation and Fast Startup with
-  `powercfg /h off`. If you turn hibernation on while a container is open, every volume is closed
-  before Windows sleeps, hibernates or shuts down.
+* `open` refuses to run while hibernation or Fast Startup is on. If you turn it on while a container is
+  open, every volume is closed before Windows sleeps, hibernates or shuts down.
+* `open` refuses containers on USB and other removable disks unless you allow them when installing. Always
+  close the container before you unplug the disk. Pulling out a disk loses what isn't written yet.
+* Disk Management shows a whole-disk container as an uninitialized disk. Initializing it overwrites
+  the LUKS header.
 * `--header` takes what `cryptsetup luksHeaderBackup` writes. Headers made with
   `cryptsetup luksFormat --header` are refused because the data of such a container starts at the
   beginning of the device.
-* WinLUKS volumes can't hold shadow copies, paging files, hibernation files or crash dumps.
-* Disk Management shows a whole-disk container as an uninitialized disk. Initializing it overwrites
-  the LUKS header.
+* The volumes can't hold shadow copies, paging files, hibernation files or crash dumps.
 * If a removable disk reports that its medium may have changed, the volume only stays open if its LUKS
   header is still there. With a detached header it is always closed. A USB stick that didn't answer
   for a while can cause this.
-* If a disk with NTFS or exFAT is pulled out while it's in use, Windows may not let go of the old volume.
-  With NTFS this can also happen if many files and folders were deleted right before the container
-  is closed. It is closed and its key is wiped, but the driver can't be updated before the next
-  restart. This hasn't been seen with ext4.
-* While a container is open, each `diskpart` command takes 10 to 25 seconds longer. Windows'
-  disk service waits because the volume isn't a plug and play device. `Mount-DiskImage` isn't
-  affected.
-* PowerShell's storage commands such as `Get-Volume` and `Write-VolumeCache` don't find the volumes for
-  the same reason. A program that flushes a file or the volume itself still reaches the disk.
-* `winluks.sys` can't be replaced while containers are open. The installer then puts the new one in
-  place for the next restart and says so.
-* The driver is test-signed. Windows must run with test signing on (`install.bat` turns it on).
+* Windows may not let go of an NTFS or exFAT volume if its disk is pulled out while in use. With NTFS
+  this can also happen if many files were deleted right before the container is closed. The container is
+  closed and its key is wiped but the driver can't be updated before the next restart.
+* The volumes aren't plug and play devices. While one is open, each `diskpart` command takes 10 to 25
+  seconds longer. PowerShell's storage commands such as `Get-Volume` and `Write-VolumeCache` don't find
+  them. `Mount-DiskImage` and programs that flush files work.
 
 ## Building
 
@@ -172,33 +162,28 @@ Copy the contents of `dist` into one folder on the Windows machine (for example 
 
 1. Back up the disk you want to open. Open it with `--readonly` until you trust the driver.
 2. If BitLocker protects the system drive, suspend it with `manage-bde -protectors -disable C:`.
-   Otherwise changing the boot configuration can trigger BitLocker recovery.
-3. Turn off Secure Boot in the firmware settings. Windows doesn't allow test signing while it is on.
+   Otherwise it can ask for the recovery key after the next restart.
+3. Turn off Secure Boot in the firmware settings. It doesn't allow test signing.
 4. Turn off hibernation and Fast Startup with `powercfg /h off`.
 5. If Microsoft Defender quarantines the files, exclude them (PowerShell):
    `Add-MpPreference -ExclusionPath C:\opt\bin`
-6. Run `install.bat`. It asks for administrator rights if it needs them.
+6. Run `install.bat`.
 
    ```
    install.bat [--allow-removable | --no-removable]
    ```
 
    Without a flag it asks whether to open containers on USB and other removable disks. Enter means no
-   or keeps what is already set. It also turns on test signing. If that wasn't on yet, restart
-   Windows when it asks you to.
+   or keeps what is already set. To change this later, run it again with the flag. It also turns on test
+   signing. If that wasn't on yet, restart Windows when it asks you to.
 
-   The files go to `C:\opt\bin`, which is added to the system `PATH`. The tray icon starts right away
-   and at every logon. The installer lets only administrators change that folder because the tray runs
-   from it as administrator. It stops if it finds a file there that an administrator didn't put there.
-7. Click the lock icon in the system tray and pick a drive or open a container from an elevated prompt:
+   The files go to `C:\opt\bin`, which is added to the system `PATH`. Only administrators can change this
+   folder because the tray icon runs from it as administrator. The installer stops if it finds a file there
+   that an administrator didn't put there.
+7. Click the lock icon in the system tray and pick a drive or use `winluks open` from an elevated prompt.
 
-   ```
-   winluks list
-   winluks open disk1p1 --readonly
-   ```
-
-For containers with ext4, install [WinExt4](https://github.com/pinting/winext4) as well. For Btrfs,
-install [WinBtrfsFork](https://github.com/pinting/winbtrfsfork).
+For containers with ext4 or Btrfs, install [WinExt4](https://github.com/pinting/winext4) or
+[WinBtrfsFork](https://github.com/pinting/winbtrfsfork) as well.
 
 To uninstall, run `winluks close --all` and then `C:\opt\bin\uninstall-winluks.bat`. Once no test-signed
 driver is installed, turn test signing off with `bcdedit /set testsigning off`.
