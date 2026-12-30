@@ -11,6 +11,7 @@
 #define WM_TRAYICON     (WM_APP + 1)
 #define WM_OPEN_MENU    (WM_APP + 2)
 #define TRAY_UID        1
+#define TRAY_TIMER      1
 
 #define ID_EXIT         1001
 #define ID_UNLOCK_BASE  2000
@@ -22,6 +23,7 @@ static HWND g_hwnd;
 static HANDLE g_mutex;
 static NOTIFYICONDATAW g_nid;
 static UINT g_taskbar_msg;
+static UINT g_show_msg;
 static WCHAR g_winluks_exe[MAX_PATH];
 static tray_drive g_drives[TRAY_MAX_DRIVES];
 static int g_num_drives;
@@ -34,6 +36,15 @@ static HICON load_tray_icon(void) {
     if (SUCCEEDED(SHGetStockIconInfo(SIID_LOCK, SHGSI_ICON | SHGSI_SMALLICON, &sii)) && sii.hIcon)
         return sii.hIcon;
     return LoadIconW(NULL, IDI_SHIELD);
+}
+
+/* Adds the icon, or updates it if it's there. This fails if the taskbar doesn't exist yet or doesn't
+ * answer, which is common right after logging on. So keep trying until it works. */
+static void show_icon(void) {
+    if (Shell_NotifyIconW(NIM_MODIFY, &g_nid) || Shell_NotifyIconW(NIM_ADD, &g_nid))
+        KillTimer(g_hwnd, TRAY_TIMER);
+    else
+        SetTimer(g_hwnd, TRAY_TIMER, 1000, NULL);
 }
 
 static bool request_elevation(void) {
@@ -123,12 +134,17 @@ static void show_tray_menu(HWND hwnd) {
 }
 
 static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == g_taskbar_msg && g_taskbar_msg != 0) {
-        Shell_NotifyIconW(NIM_ADD, &g_nid);
+    if ((msg == g_taskbar_msg && g_taskbar_msg != 0) || (msg == g_show_msg && g_show_msg != 0)) {
+        show_icon();
         return 0;
     }
 
     switch (msg) {
+        case WM_TIMER:
+            if (wParam == TRAY_TIMER)
+                show_icon();
+            return 0;
+
         case WM_TRAYICON:
             if (lParam == WM_LBUTTONUP || lParam == WM_RBUTTONUP)
                 show_tray_menu(hwnd);
@@ -182,8 +198,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int nShow) 
     g_inst = hInst;
     g_is_admin = IsUserAnAdmin() != FALSE;
 
+    g_show_msg = RegisterWindowMessageW(L"WinLuksTrayShow");
     g_mutex = CreateMutexW(NULL, TRUE, L"Local\\WinLuksTrayMutex");
     if (!g_mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        // it's running already, so make sure that its icon is there
+        PostMessageW(HWND_BROADCAST, g_show_msg, 0, 0);
         if (g_mutex) CloseHandle(g_mutex);
         return 0;
     }
@@ -207,6 +226,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int nShow) 
         return 1;
     }
 
+    // We run as administrator, but Explorer doesn't. Without this Windows would keep the message from us
+    // that says that there's a new taskbar, which has no icons yet.
+    ChangeWindowMessageFilterEx(g_hwnd, g_taskbar_msg, MSGFLT_ALLOW, NULL);
+    ChangeWindowMessageFilterEx(g_hwnd, g_show_msg, MSGFLT_ALLOW, NULL);
+
     ZeroMemory(&g_nid, sizeof(g_nid));
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_hwnd;
@@ -215,7 +239,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int nShow) 
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = load_tray_icon();
     wcscpy(g_nid.szTip, g_is_admin ? L"WinLUKS" : L"WinLUKS (click to unlock as Administrator)");
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    show_icon();
 
     if (cmdLine && wcsstr(cmdLine, L"--open-menu"))
         PostMessageW(g_hwnd, WM_OPEN_MENU, 0, 0);
