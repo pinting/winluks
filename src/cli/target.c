@@ -243,14 +243,20 @@ static bool volume_overlaps(HANDLE volume, DWORD disk, uint64_t start, uint64_t 
 
 /* Some drivers have volumes of their own on top of the partitions or disks. They don't always keep
  * others from opening these, so locking wouldn't notice. Returns whether there is such a volume on
- * top of the target, or the target itself is one. */
-static bool has_volume_on_top(const target* t) {
+ * top of the target, or the target itself is one. Those whose names start with own_volumes are fine,
+ * as we know that their driver lets go of them when they're locked. */
+static bool has_volume_on_top(const target* t, const WCHAR* own_volumes) {
     STORAGE_DEVICE_NUMBER number;
     PARTITION_INFORMATION_EX info;
     WCHAR own[MAX_PATH + 1], other[MAX_PATH + 1], path[MAX_PATH];
     uint64_t start = 0;
     bool found = false;
     HANDLE h, search;
+
+    if (!query_device_name(t->h, own))
+        own[0] = 0;
+    else if (own_volumes && !_wcsnicmp(own, own_volumes, wcslen(own_volumes)))
+        return false;
 
     if (!ask_device(t->h, IOCTL_STORAGE_GET_DEVICE_NUMBER, &number, sizeof(number)) || number.DeviceType != FILE_DEVICE_DISK) {
         /* This isn't a partition or a disk. Open containers don't tell where they are. */
@@ -259,9 +265,6 @@ static bool has_volume_on_top(const target* t) {
         return ask_device(t->h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &extents, sizeof(extents)) ||
                GetLastError() == ERROR_MORE_DATA;
     }
-
-    if (!query_device_name(t->h, own))
-        own[0] = 0;
 
     /* the volume could have passed on the question to the partition, whose name is another one */
     _snwprintf(path, ARRAYSIZE(path), L"\\Device\\Harddisk%lu\\Partition%lu", number.DeviceNumber, number.PartitionNumber);
@@ -319,7 +322,7 @@ static void describe_contents(target* t) {
         WideCharToMultiByte(CP_UTF8, 0, label, -1, label8, sizeof(label8), NULL, NULL);
         WideCharToMultiByte(CP_UTF8, 0, fs, -1, fs8, sizeof(fs8), NULL, NULL);
         label8[sizeof(label8) - 1] = fs8[sizeof(fs8) - 1] = 0;
-        snprintf(t->contents, sizeof(t->contents), label8[0] ? "%s volume \"%s\"" : "%s", fs8, label8);
+        snprintf(t->contents, sizeof(t->contents), label8[0] ? "the %s volume \"%s\"" : "%s", fs8, label8);
     } else if (!read_start(t, size))
         strcpy(t->contents, "something that can't be read");
     else if (!memcmp(t->buffer, "LUKS\xba\xbe", 6))
@@ -351,7 +354,7 @@ static bool get_dimensions(target* t) {
     return true;
 }
 
-static bool check_target(target* t, const char* program) {
+static bool check_target(target* t, const char* program, const WCHAR* own_volumes) {
     const char* purpose;
 
     if (!get_dimensions(t)) {
@@ -386,7 +389,7 @@ static bool check_target(target* t, const char* program) {
         return false;
     }
 
-    if (has_volume_on_top(t)) {
+    if (has_volume_on_top(t, own_volumes)) {
         complain_in_use(program);
         return false;
     }
@@ -394,7 +397,7 @@ static bool check_target(target* t, const char* program) {
     return true;
 }
 
-bool target_open(target* t, const char* program, const WCHAR* nt_path) {
+bool target_open(target* t, const char* program, const WCHAR* nt_path, const WCHAR* own_volumes) {
     memset(t, 0, sizeof(*t));
     wcsncpy(t->nt_path, nt_path, MAX_PATH - 1);
 
@@ -419,7 +422,7 @@ bool target_open(target* t, const char* program, const WCHAR* nt_path) {
         return false;
     }
 
-    if (!check_target(t, program)) {
+    if (!check_target(t, program, own_volumes)) {
         target_close(t);
         return false;
     }

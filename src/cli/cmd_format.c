@@ -394,7 +394,7 @@ static int open_target(const format_opts* o, target* t) {
         return EXIT_BUSY;
     }
 
-    if (!target_open(t, "winluks", nt_path))
+    if (!target_open(t, "winluks", nt_path, NULL))
         return EXIT_BUSY;
 
     if (t->size < LUKS_NEW_MIN_SIZE) {
