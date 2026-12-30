@@ -1005,7 +1005,7 @@ static NTSTATUS check_header(wl_volume* vol, uint64_t offset) {
     static const uint8_t magic1[6] = { 'L', 'U', 'K', 'S', 0xba, 0xbe };
     static const uint8_t magic2[6] = { 'S', 'K', 'U', 'L', 0xba, 0xbe };
 
-    if (offset % vol->lower_sector_size || offset + len > vol->lower_length)
+    if (offset % vol->lower_sector_size || offset > vol->lower_length || len > vol->lower_length - offset)
         return STATUS_INVALID_PARAMETER;
 
     buf = ExAllocatePoolWithTag(NonPagedPoolNx, len, WL_TAG);
