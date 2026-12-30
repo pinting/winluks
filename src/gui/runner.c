@@ -7,23 +7,22 @@
 #include <stdio.h>
 #include <wchar.h>
 
+// It's always in our own folder. Without a path Windows would also look in the current one, which could
+// have somebody else's program of this name, and we run as administrator.
 void tray_find_winluks_exe(WCHAR* out, size_t out_cap) {
     WCHAR dir[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        WCHAR* slash = wcsrchr(dir, L'\\');
-        if (slash) {
-            slash[1] = 0;
-            if (wcslen(dir) + 12 < out_cap) {
-                wcscpy(out, dir);
-                wcscat(out, L"winluks.exe");
-                if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES)
-                    return;
-            }
+    WCHAR* slash = n > 0 && n < MAX_PATH ? wcsrchr(dir, L'\\') : NULL;
+
+    out[0] = 0;
+
+    if (slash) {
+        slash[1] = 0;
+        if (wcslen(dir) + 12 < out_cap) {
+            wcscpy(out, dir);
+            wcscat(out, L"winluks.exe");
         }
     }
-    wcsncpy(out, L"winluks.exe", out_cap - 1);
-    out[out_cap - 1] = 0;
 }
 
 void tray_utf8_to_wide(const char* src, WCHAR* dst, int dst_cap) {
@@ -48,6 +47,9 @@ bool tray_run_winluks(const WCHAR* exe, const WCHAR* args, const char* stdin_dat
 
     if (out && out_cap) out[0] = 0;
     if (err_out && err_cap) err_out[0] = 0;
+
+    if (!exe[0])
+        return false;
 
     if (!CreatePipe(&out_r, &out_w, &sa, 0))
         return false;
