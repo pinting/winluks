@@ -172,7 +172,7 @@ int luks_read_header(luks_read_fn rd, void* ctx, uint64_t device_size, luks_head
 int luks_unlock(const luks_header* hdr, luks_read_fn rd, void* ctx, const uint8_t* pass, size_t passlen,
                 int slot, uint8_t* key, uint32_t* key_len, int* slot_used);
 
-// Checks a volume key against the digest in the header. Only used by the tests.
+// Checks a volume key against the digest in the header.
 int luks_verify_key(const luks_header* hdr, const uint8_t* key, uint32_t key_len);
 
 // Derives a key from a passphrase.

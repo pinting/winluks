@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <stdio.h>
 #include "winapi.h"
 #include "luks_user.h"
 
@@ -31,6 +32,9 @@ const char* cli_mode_name(uint32_t mode);
 void cli_format_size(uint64_t v, char* out, size_t len);
 bool cli_parse_u64(const WCHAR* s, uint64_t* v);
 void cli_json_str(const char* s);
+// Prints text from a header. Control characters become question marks, as they could change what the
+// console shows.
+void cli_print_text(FILE* f, const char* s);
 void cli_json_wstr(const WCHAR* ws);
 bool cli_parse_json_only_flag(int argc, WCHAR** argv, bool* json);
 int cli_need_control(HANDLE* ctl);

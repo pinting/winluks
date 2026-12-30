@@ -154,7 +154,9 @@ int cmd_list(int argc, WCHAR** argv) {
                 fputs("null", stdout);
             printf(",\"volume\":%u}", open_vol);
         } else {
-            printf("%-10ls %10s  %-6s %-36s %s\n", devs[i].name, size, type, uuid, status);
+            printf("%-10ls %10s  %-6s %-36s ", devs[i].name, size, type, uuid);
+            cli_print_text(stdout, status);
+            putchar('\n');
         }
     }
 
@@ -297,6 +299,12 @@ static const char* kdf_name(int t) {
     }
 }
 
+static void print_field(const char* name, const char* text) {
+    fputs(name, stdout);
+    cli_print_text(stdout, text);
+    putchar('\n');
+}
+
 int cmd_dump(int argc, WCHAR** argv) {
     WCHAR nt_path[MAX_PATH];
     const WCHAR* header_file = NULL;
@@ -335,8 +343,8 @@ int cmd_dump(int argc, WCHAR** argv) {
     printf("version:        %d\n", hdr->version);
     printf("UUID:           %s\n", hdr->uuid_str);
     if (hdr->version == 2) {
-        printf("label:          %s\n", hdr->label[0] ? hdr->label : "(none)");
-        printf("subsystem:      %s\n", hdr->subsystem[0] ? hdr->subsystem : "(none)");
+        print_field("label:          ", hdr->label[0] ? hdr->label : "(none)");
+        print_field("subsystem:      ", hdr->subsystem[0] ? hdr->subsystem : "(none)");
         printf("header size:    %llu (primary %s, secondary %s), seqid %llu\n", (unsigned long long)hdr->hdr_size,
                hdr->primary_valid ? "ok" : "BAD", hdr->secondary_valid ? "ok" : "BAD", (unsigned long long)hdr->seqid);
     }
@@ -369,7 +377,7 @@ int cmd_dump(int argc, WCHAR** argv) {
     }
 
     if (hdr->unsupported[0])
-        printf("NOT SUPPORTED:  %s\n", hdr->unsupported);
+        print_field("NOT SUPPORTED:  ", hdr->unsupported);
 
     r = hdr->unsupported[0] ? EXIT_UNSUPPORTED : EXIT_OK;
 

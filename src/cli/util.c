@@ -121,6 +121,18 @@ void cli_json_str(const char* s) {
     putchar('"');
 }
 
+void cli_print_text(FILE* f, const char* s) {
+    for (; *s; s++) {
+        const unsigned char c = (unsigned char)*s, next = (unsigned char)s[1];
+
+        if (c == 0xC2 && next >= 0x80 && next < 0xA0) { // U+0080 to U+009F
+            fputc('?', f);
+            s++;
+        } else
+            fputc(c < 0x20 || c == 0x7F ? '?' : c, f);
+    }
+}
+
 void cli_json_wstr(const WCHAR* ws) {
     if (!ws || !ws[0]) {
         fputs("\"\"", stdout);
@@ -219,11 +231,13 @@ int cli_load_header(const WCHAR* devarg, const WCHAR* header_file, WCHAR* nt_pat
     r = luks_read_header(wl_reader_read, hdr_rd, header_file ? 0 : dev->size, hdr, err, sizeof(err));
     if (r != LUKS_OK) {
         if (r == LUKS_ERR_FORMAT)
-            fprintf(stderr, "winluks: %ls is not a LUKS container%s%s\n", header_file ? header_file : nt_path, err[0] ? ": " : "", err);
+            fprintf(stderr, "winluks: %ls is not a LUKS container%s", header_file ? header_file : nt_path, err[0] ? ": " : "");
         else if (r == LUKS_ERR_UNSUPPORTED)
-            fprintf(stderr, "winluks: unsupported LUKS container: %s\n", err);
+            fprintf(stderr, "winluks: unsupported LUKS container: ");
         else
-            fprintf(stderr, "winluks: reading the header failed: %s %s\n", luks_strerror(r), err);
+            fprintf(stderr, "winluks: reading the header failed: %s ", luks_strerror(r));
+        cli_print_text(stderr, err);
+        fputc('\n', stderr);
 
         if (header_file)
             wl_reader_close(hdr_rd);

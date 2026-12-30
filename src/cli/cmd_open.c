@@ -230,7 +230,9 @@ static int check_device(opening* c) {
     }
 
     if (hdr->unsupported[0]) {
-        fprintf(stderr, "winluks: unsupported LUKS container: %s\n", hdr->unsupported);
+        fprintf(stderr, "winluks: unsupported LUKS container: ");
+        cli_print_text(stderr, hdr->unsupported);
+        fputc('\n', stderr);
         return EXIT_UNSUPPORTED;
     }
 
@@ -527,6 +529,11 @@ int cli_open_new(const cli_new_container* n) {
         c.key_len = n->key_len;
         r = cli_load_header(n->nt_path, NULL, c.nt_path, &c.dev, &c.hrd, c.hdr);
         c.have_dev = r == EXIT_OK;
+    }
+    // with the wrong key the volume would look empty, and get formatted
+    if (!r && luks_verify_key(c.hdr, c.key, c.key_len) != LUKS_OK) {
+        fprintf(stderr, "winluks: %ls is another container now, it wasn't opened\n", n->name);
+        r = EXIT_ERROR;
     }
     if (!r)
         r = check_device(&c);
