@@ -222,6 +222,9 @@ int luks_create(const luks_new_options* o, uint64_t device_size, const uint8_t* 
         ret = erase_old(dev);
     if (ret == LUKS_OK)
         ret = write_keyslot(dev, &h.kdf, pass, passlen, key);
+    // without its keyslot, the container could never be opened, so that has to be on disk before the header
+    if (ret == LUKS_OK && dev->flush(dev->ctx))
+        ret = LUKS_ERR_IO;
     if (ret == LUKS_OK)
         ret = write_header(dev, o, &h, true);
     if (ret == LUKS_OK)
