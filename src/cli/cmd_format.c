@@ -198,7 +198,7 @@ static int create_filesystem(WCHAR letter, void* ctx) {
     else if (!o->fs->in_system32)
         n = _snwprintf(command, ARRAYSIZE(command), L"\"%ls\" %lc: --yes --label \"%ls\"", path, letter, label);
     else
-        n = _snwprintf(command, ARRAYSIZE(command), label[0] ? L"\"%ls\" %lc: \"%ls\"" : L"\"%ls\" %lc:", path, letter, label);
+        n = _snwprintf(command, ARRAYSIZE(command), label[0] ? L"\"%ls\" %lc: \"%ls\" /yes" : L"\"%ls\" %lc: /yes", path, letter, label);
 
     if (n < 0 || (size_t)n >= ARRAYSIZE(command))
         return EXIT_ERROR;
