@@ -217,6 +217,25 @@ static uint8_t* map_irp_buffer(PIRP Irp) {
     return MmGetSystemAddressForMdlSafe(Irp->MdlAddress, (MM_PAGE_PRIORITY)(prio | MdlMappingNoExecute));
 }
 
+/* For the workers. If Windows can't map the buffer because memory is short, wait for a moment and try
+ * again. Giving up would look like a broken disk to the file system, which could then stop all writes. */
+static uint8_t* map_irp_buffer_patiently(wl_volume* vol, PIRP Irp) {
+    for (int tries = 0; ; tries++) {
+        LARGE_INTEGER delay;
+        uint8_t* buf = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, (MM_PAGE_PRIORITY)(HighPagePriority | MdlMappingNoExecute));
+
+        if (buf)
+            return buf;
+        if (tries == 50) {
+            LOG("volume %lu: can't map a buffer of %lu bytes, out of memory\n", vol->number, MmGetMdlByteCount(Irp->MdlAddress));
+            return NULL;
+        }
+
+        delay.QuadPart = -10 * 10000; // 10 ms
+        KeDelayExecutionThread(KernelMode, false, &delay);
+    }
+}
+
 static void split_account(wl_split* sp, NTSTATUS Status, ULONG bytes);
 
 _Function_class_(IO_COMPLETION_ROUTINE)
@@ -388,7 +407,7 @@ static NTSTATUS write_range(wl_volume* vol, wl_worker* w, PIRP Irp, const uint8_
 }
 
 static NTSTATUS do_write(wl_volume* vol, wl_worker* w, PIRP Irp) {
-    uint8_t* src = map_irp_buffer(Irp);
+    uint8_t* src = map_irp_buffer_patiently(vol, Irp);
 
     if (!src)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -516,7 +535,7 @@ static NTSTATUS do_read_fallback(wl_volume* vol, wl_worker* w, PIRP Irp) {
     NTSTATUS Status = STATUS_SUCCESS;
     uint8_t* dst;
 
-    dst = map_irp_buffer(Irp);
+    dst = map_irp_buffer_patiently(vol, Irp);
     if (!dst)
         return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -549,7 +568,7 @@ static void process_irp(wl_volume* vol, wl_worker* w, PIRP Irp) {
      * a megabyte of writes. */
 
     if (work == WORK_READ_DECRYPT) {
-        uint8_t* buf = map_irp_buffer(Irp);
+        uint8_t* buf = map_irp_buffer_patiently(vol, Irp);
         ULONG length = IrpSp->Parameters.Read.Length;
 
         if (!buf)
