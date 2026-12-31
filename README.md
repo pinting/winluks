@@ -33,10 +33,6 @@ closed volume 1
 The driver creates a volume device for each open container. Windows only loads it when a container is
 opened. It isn't a filter driver and has no part in booting.
 
-**NTFS vs. LUKS + ext4 Samsung SSD 870 EVO 1TB SATA3**
-
-![Samsung SSD 870 EVO 1TB WinLUKS and WinExt4](screenshot.png)
-
 ## Related projects
 
 WinLUKS is developed as part of [volume-drivers](https://github.com/pinting/volume-drivers), which
@@ -144,6 +140,12 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 * The volumes aren't plug and play devices. While one is open, each `diskpart` command takes 10 to 25
   seconds longer. PowerShell's storage commands such as `Get-Volume` and `Write-VolumeCache` don't find
   them. `Mount-DiskImage` and programs that flush files work.
+
+## Performance
+
+**NTFS vs. LUKS + ext4 vs. LUKS + btrfs on Samsung SSD 970 EVO Plus 1TB NVMe**
+
+![NTFS vs. LUKS + ext4 vs. LUKS + btrfs](screenshot.png)
 
 ## Building
 
