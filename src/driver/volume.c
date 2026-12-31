@@ -426,6 +426,14 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
  * Teardown
  * ------------------------------------------------------------------------ */
 
+// Whether a filesystem has refused to be locked because some data couldn't be written. WinExt4 and
+// WinBtrfsFork do so. This has to be told apart from open files, as the caller might just try again
+// for those. The next attempt succeeds, and nobody would know that there's data missing.
+static bool is_lost_write(NTSTATUS Status) {
+    return Status == STATUS_IO_DEVICE_ERROR || Status == STATUS_DEVICE_DATA_ERROR || Status == STATUS_CRC_ERROR ||
+           Status == STATUS_DISK_FULL || Status == STATUS_IO_TIMEOUT || Status == STATUS_MEDIA_WRITE_PROTECTED;
+}
+
 // Dismounts any filesystem on the volume. On success, *h is a handle that keeps the unmounted
 // volume locked until the device is deleted. *stuck is optional, and is set if a forced dismount
 // has left the filesystem mounted.
@@ -472,7 +480,7 @@ static NTSTATUS dismount_fs(wl_volume* vol, bool force, HANDLE* h, bool* stuck) 
         if (!force) {
             ZwClose(*h);
             *h = NULL;
-            return STATUS_DEVICE_BUSY;
+            return is_lost_write(lock_status) ? lock_status : STATUS_DEVICE_BUSY;
         }
     }
 

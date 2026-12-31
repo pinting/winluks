@@ -65,6 +65,13 @@ static winluks_volume_info* find_volume(winluks_list_reply* vols, const WCHAR* a
     return NULL;
 }
 
+/* The errors for which the driver refuses to close a volume whose filesystem couldn't write all of
+ * its data, see is_lost_write in driver/volume.c. */
+static bool is_lost_write(DWORD err) {
+    return err == ERROR_IO_DEVICE || err == ERROR_CRC || err == ERROR_DISK_FULL || err == ERROR_SEM_TIMEOUT ||
+           err == ERROR_WRITE_PROTECT;
+}
+
 static int close_one(HANDLE ctl, winluks_volume_info* v, bool force) {
     WCHAR letter = wl_device_letter((const WCHAR*)v->device_name, NULL, 0);
     DWORD err;
@@ -86,6 +93,11 @@ static int close_one(HANDLE ctl, winluks_volume_info* v, bool force) {
         fprintf(stderr, "winluks: volume %u%s%lc%s is in use: close the files and programs using it, or use --force\n", v->volume_number,
                 letter ? " (" : "", letter ? letter : L' ', letter ? ":)" : "");
         return EXIT_BUSY;
+    } else if (is_lost_write(err)) {
+        fprintf(stderr, "winluks: volume %u%s%lc%s is still open: some data couldn't be written to it and is lost. Check the\n"
+                "disk and the files you changed last. Then close it again\n", v->volume_number, letter ? " (" : "",
+                letter ? letter : L' ', letter ? ":)" : "");
+        return EXIT_ERROR;
     } else if (err) {
         cli_print_error("closing failed", err);
         return cli_exit_code_for(err);
