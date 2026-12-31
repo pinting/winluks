@@ -29,7 +29,7 @@
 #define WL_MAX_WORKERS          8
 #define WL_SLOTS                2           // number of writes that each worker can have in progress
 #define WL_CHUNK                (512 * 1024)
-#define WL_SPLIT_MIN            (128 * 1024) // writes of at least this size are split between the workers
+#define WL_SPLIT_MIN            (128 * 1024) // size of the pieces when large requests are split between the workers
 #define WL_SPLIT_ALIGN          (64 * 1024)  // alignment of the pieces, a multiple of any sector size
 #define WL_INLINE_READ_MAX      (64 * 1024)
 /* Minimum amount of stack that has to be left for encrypting on a stack that isn't ours
@@ -117,12 +117,12 @@ typedef struct _wl_fast_slot {
     ULONG length;
 } wl_fast_slot;
 
-// A large write that has been split between the workers, with one piece for each (io.c).
+// A large read or write that has been split between the workers, with one piece for each (io.c).
 struct _wl_split {
     wl_volume* vol;
     PIRP irp;
     uint8_t* src;               // the caller's buffer, which is mapped only once
-    volatile LONG left;         // number of bytes not yet written, after the last of which the IRP is completed
+    volatile LONG left;         // number of bytes not yet done, after the last of which the IRP is completed
     volatile LONG status;       // the first error
 };
 
@@ -205,7 +205,7 @@ struct _wl_volume {
     KSPIN_LOCK queue_lock;
     LIST_ENTRY queue;
     LIST_ENTRY quick;           // quick work (WORK_FAST_WRITE and WORK_FORWARD_READ), which is done first
-    LIST_ENTRY pieces;          // pieces of split writes (wl_piece), which are done next
+    LIST_ENTRY pieces;          // pieces of split reads and writes (wl_piece), which are done next
     LIST_ENTRY held;            // requests waiting for the medium to be verified (io.c)
     bool verify_wanted;         // a worker has to verify the medium
     bool verifying;             // a worker is verifying it now

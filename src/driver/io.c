@@ -4,7 +4,8 @@
 /* The data path and volume IOCTLs.
  *
  * For reads we pass the caller's IRP on to the lower device, which puts the ciphertext in the
- * caller's own buffer. Once it completes, a worker decrypts it in place.
+ * caller's own buffer. Once it completes, a worker decrypts it in place, or several for a large
+ * one.
  *
  * For writes, a worker encrypts the data into its own bounce buffers and writes those with its
  * own IRPs, with two chunks in progress per worker. All of these are allocated in advance.
@@ -414,7 +415,7 @@ static NTSTATUS do_write(wl_volume* vol, wl_worker* w, PIRP Irp) {
     return write_range(vol, w, Irp, src, 0, IoGetCurrentIrpStackLocation(Irp)->Parameters.Write.Length);
 }
 
-// Records that part of a split write has been written or has failed. After the last part, this
+// Records that part of a split request is done or has failed. After the last part, this
 // completes the IRP.
 static void split_account(wl_split* sp, NTSTATUS Status, ULONG bytes) {
     if (!NT_SUCCESS(Status))
@@ -436,20 +437,27 @@ static void idle_slots(wl_volume* vol, wl_worker* w) {
         slot_wait(vol, &w->slot[i], IRP_MJ_WRITE);
 }
 
-/* Encrypts a piece of a split write and sends it to the lower device without waiting. slot_done
- * does the accounting for each write, and this function does it for any bytes that never get
- * sent. Once the last write has been sent, the split might no longer exist, along with the piece
- * in it. */
+/* Decrypts a piece of a split read. Or encrypts one of a split write, and sends it to the lower
+ * device without waiting. slot_done does the accounting for each write, and this function does it
+ * for any bytes that never get sent. Once the last write has been sent, the split might no longer
+ * exist, along with the piece in it. */
 static void process_piece(wl_volume* vol, wl_worker* w, wl_piece* p) {
     wl_split* sp = p->split;
     PIRP Irp = sp->irp;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     uint64_t offset = (uint64_t)IrpSp->Parameters.Write.ByteOffset.QuadPart;
     UCHAR sl_flags = IrpSp->Flags & (SL_WRITE_THROUGH | SL_FT_SEQUENTIAL_WRITE | SL_OVERRIDE_VERIFY_VOLUME);
-    const uint8_t* src = sp->src;
+    uint8_t* src = sp->src;
     ULONG pos = p->pos, end = p->end;
     NTSTATUS Status = STATUS_SUCCESS;
     unsigned int next = 0;
+
+    // the data has already been read
+    if (IrpSp->MajorFunction == IRP_MJ_READ) {
+        wl_crypt(vol, false, (uint64_t)IrpSp->Parameters.Read.ByteOffset.QuadPart + pos, src + pos, src + pos, end - pos);
+        split_account(sp, STATUS_SUCCESS, end - pos);
+        return;
+    }
 
     while (pos < end) {
         wl_slot* s = &w->slot[next];
@@ -521,6 +529,53 @@ static bool split_write(wl_volume* vol, PIRP Irp, ULONG length) {
         InsertTailList(&vol->pieces, &p[i].link);
     }
     KeReleaseSpinLock(&vol->queue_lock, irql);
+
+    KeReleaseSemaphore(&vol->queue_sem, IO_NO_INCREMENT, (LONG)n, false);
+    return true;
+}
+
+/* Splits a large read between the workers once the lower device is done with it, for the same
+ * reason. A single CPU needs about as long to decrypt a megabyte as a fast disk to read it. This is
+ * only worth it if the workers have nothing else to do. Otherwise there are more reads waiting,
+ * and each worker decrypts one of them. Called at up to DISPATCH_LEVEL. */
+static bool split_read(wl_volume* vol, PIRP Irp, ULONG length) {
+    ULONG n = min(length / WL_SPLIT_MIN, vol->num_workers), piece;
+    wl_split* sp;
+    wl_piece* p;
+    uint8_t* buf;
+    KIRQL irql;
+    bool idle;
+
+    if (n < 2 || length > MAXLONG || !IsListEmpty(&vol->pieces) || !IsListEmpty(&vol->queue) || !(buf = map_irp_buffer(Irp)))
+        return false;
+    sp = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*sp) + n * sizeof(*p), WL_TAG);
+    if (!sp)
+        return false;
+    sp->vol = vol;
+    sp->irp = Irp;
+    sp->src = buf;
+    sp->left = (LONG)length;
+    sp->status = STATUS_SUCCESS;
+    p = (wl_piece*)(sp + 1);
+
+    piece = ((length + n - 1) / n + WL_SPLIT_ALIGN - 1) & ~(ULONG)(WL_SPLIT_ALIGN - 1);
+    n = (length + piece - 1) / piece;
+    for (ULONG i = 0; i < n; i++) {
+        p[i].split = sp;
+        p[i].pos = i * piece;
+        p[i].end = i + 1 < n ? (i + 1) * piece : length;
+    }
+
+    KeAcquireSpinLock(&vol->queue_lock, &irql);
+    idle = IsListEmpty(&vol->pieces) && IsListEmpty(&vol->queue);
+    for (ULONG i = 0; idle && i < n; i++)
+        InsertTailList(&vol->pieces, &p[i].link);
+    KeReleaseSpinLock(&vol->queue_lock, irql);
+
+    if (!idle) {
+        ExFreePoolWithTag(sp, WL_TAG);
+        return false;
+    }
 
     KeReleaseSemaphore(&vol->queue_sem, IO_NO_INCREMENT, (LONG)n, false);
     return true;
@@ -1042,7 +1097,8 @@ static NTSTATUS __stdcall read_done(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID
             }
         }
 
-        queue_irp(vol, Irp, WORK_READ_DECRYPT);
+        if (!split_read(vol, Irp, length))
+            queue_irp(vol, Irp, WORK_READ_DECRYPT);
         return STATUS_MORE_PROCESSING_REQUIRED;
     }
 
