@@ -10,8 +10,6 @@
 >
 > Everything is provided as is with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
->
-> **Under development!**
 
 WinLUKS is the Windows counterpart of `cryptsetup`. It creates LUKS containers and opens them as ordinary
 Windows volumes with any file system that Windows has a driver for.
@@ -145,10 +143,10 @@ Exit codes: 0 success, 1 usage, 2 wrong passphrase, 3 unsupported container, 4 b
 
 **NTFS vs. LUKS + ext4 vs. LUKS + btrfs on Samsung SSD 970 EVO Plus 1TB NVMe**
 
-Measured with volume-drivers [`648a3dc`](https://github.com/pinting/volume-drivers/commit/648a3dc): WinLUKS
-[`89cff64`](https://github.com/pinting/winluks/commit/89cff64), WinExt4
-[`6141f7b`](https://github.com/pinting/winext4/commit/6141f7b) and WinBtrfsFork
-[`70ce9e60`](https://github.com/pinting/winbtrfsfork/commit/70ce9e60).
+Measured with volume-drivers [`d6585f7`](https://github.com/pinting/volume-drivers/commit/d6585f7): WinLUKS
+[`5665b7d`](https://github.com/pinting/winluks/commit/5665b7d), WinExt4
+[`1762f26`](https://github.com/pinting/winext4/commit/1762f26) and WinBtrfsFork
+[`d7c710b9`](https://github.com/pinting/winbtrfsfork/commit/d7c710b9).
 
 ![NTFS vs. LUKS + ext4 vs. LUKS + btrfs](screenshot.png)
 
