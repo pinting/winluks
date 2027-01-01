@@ -325,6 +325,7 @@ static void __stdcall work_routine(PDEVICE_OBJECT DeviceObject, PVOID context) {
     free_work(w);
 
     ObDereferenceObject(devobj);
+    ExReleaseRundownProtection(&wl.work_rundown);
 }
 
 /* Queues the volume's work item, which was allocated when opening it. This is used for teardown
@@ -338,6 +339,11 @@ static bool queue_work(wl_volume* vol, bool teardown, bool unregister, PVOID not
         w = alloc_work();       // This shouldn't happen, as the one allocated in advance is only used once.
     if (!w)
         return false;
+
+    if (!ExAcquireRundownProtection(&wl.work_rundown)) {
+        free_work(w);
+        return false;
+    }
 
     w->vol = vol;
     w->teardown = teardown;
@@ -380,13 +386,18 @@ _Function_class_(DRIVER_NOTIFICATION_CALLBACK_ROUTINE)
 static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Context) {
     TARGET_DEVICE_REMOVAL_NOTIFICATION* n = NotificationStructure;
     wl_volume* vol = Context;
-    NTSTATUS Status;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (!ExAcquireRundownProtection(&wl.work_rundown))
+        return STATUS_SUCCESS;
 
     if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE)) {
         // A close that's in progress might still fail because of open files, leaving the volume
         // open.
-        if (InterlockedCompareExchange(&vol->teardown_started, 0, 0))
-            return vol->state == WINLUKS_STATE_DEAD ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        if (InterlockedCompareExchange(&vol->teardown_started, 0, 0)) {
+            Status = vol->state == WINLUKS_STATE_DEAD ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            goto out;
+        }
 
         LOG("volume %lu: underlying device query-remove\n", vol->number);
 
@@ -394,16 +405,17 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
         Status = wl_teardown(vol, false, false, true);
         if (!NT_SUCCESS(Status)) {
             LOG("volume %lu: vetoing removal (%08lx)\n", vol->number, Status);
-            return STATUS_UNSUCCESSFUL;
+            Status = STATUS_UNSUCCESSFUL;
+            goto out;
         }
 
-        return STATUS_SUCCESS;
+        Status = STATUS_SUCCESS;
     } else if (IsEqualGUID(&n->Event, &GUID_TARGET_DEVICE_REMOVE_COMPLETE)) {
         // do this first, as teardown_failed checks it if a close in progress fails
         InterlockedExchange(&vol->device_gone, 1);
 
         if (InterlockedCompareExchange(&vol->teardown_started, 0, 0))
-            return STATUS_SUCCESS;
+            goto out;
 
         LOG("volume %lu: underlying device removed without warning\n", vol->number);
 
@@ -419,7 +431,10 @@ static NTSTATUS __stdcall pnp_callback(PVOID NotificationStructure, PVOID Contex
         LOG("volume %lu: underlying device removal cancelled\n", vol->number);
     }
 
-    return STATUS_SUCCESS;
+out:
+    ExReleaseRundownProtection(&wl.work_rundown);
+
+    return Status;
 }
 
 /* ------------------------------------------------------------------------
@@ -805,6 +820,10 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     // all requests fail from here on
     InterlockedExchange(&vol->state, WINLUKS_STATE_DEAD);
 
+    // Wait for finish_open (including mountmgr_arrival) and all in-flight I/O before deleting
+    // mount points, so mountmgr_arrival can't race ahead and leave an orphaned drive letter.
+    ExWaitForRundownProtectionRelease(&vol->rundown);
+
     // A leftover drive letter wouldn't refer to anything, so if memory is low, keep trying.
     for (int tries = 0; ; tries++) {
         Status = mountmgr_delete_points(vol);
@@ -814,8 +833,6 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     }
     if (!NT_SUCCESS(Status))
         LOG("volume %lu: IOCTL_MOUNTMGR_DELETE_POINTS returned %08lx\n", vol->number, Status);
-
-    ExWaitForRundownProtectionRelease(&vol->rundown);
 
     volume = open_to_invalidate(vol);
     if (volume)
@@ -848,12 +865,6 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
     notify = vol->pnp_notify;
     vol->pnp_notify = NULL;
 
-    lock_list_exclusive();
-    RemoveEntryList(&vol->list_entry);
-    wl.num_volumes--;
-    wl_update_unload();
-    unlock_list();
-
     if (notify) {
         if (in_pnp_callback) {
             // the callback can't unregister itself, and vol stays valid until the work item has run
@@ -863,7 +874,27 @@ NTSTATUS wl_teardown(wl_volume* vol, bool force, bool device_gone, bool in_pnp_c
             IoUnregisterPlugPlayNotificationEx(notify);
     }
 
-    free_volume_resources(vol);
+    // Stop workers, wipe keys, and release lower handles before unlinking from wl.volumes and
+    // allowing DriverUnload. Keep lower_path.Buffer until after unlinking so wl_ioctl_list can
+    // still read it safely under wl.lock.
+    {
+        PWCH lower_buf = vol->lower_path.Buffer;
+
+        vol->lower_path.Buffer = NULL;
+        free_volume_resources(vol);
+        vol->lower_path.Buffer = lower_buf;
+    }
+
+    lock_list_exclusive();
+    RemoveEntryList(&vol->list_entry);
+    wl.num_volumes--;
+    wl_update_unload();
+    unlock_list();
+
+    if (vol->lower_path.Buffer) {
+        ExFreePoolWithTag(vol->lower_path.Buffer, WL_TAG);
+        vol->lower_path.Buffer = NULL;
+    }
 
     LOG("volume %lu: closed\n", vol->number);
 
@@ -890,17 +921,21 @@ ULONG wl_count_volumes(void) {
 }
 
 void wl_close_all(bool force) {
-    while (true) {
+    // Re-scan after waiting so that if a concurrent non-forced teardown fails (e.g. open files)
+    // and resets teardown_started, we still tear the volume down with force.
+    for (int waits = 0; waits < 300; ) {
         wl_volume* vol = NULL;
+        bool empty;
         LIST_ENTRY* le;
         NTSTATUS Status;
 
         lock_list_shared();
+        empty = IsListEmpty(&wl.volumes);
 
         for (le = wl.volumes.Flink; le != &wl.volumes; le = le->Flink) {
             wl_volume* v = CONTAINING_RECORD(le, wl_volume, list_entry);
 
-            if (!v->teardown_started) {
+            if (!InterlockedCompareExchange(&v->teardown_started, 0, 0)) {
                 vol = v;
                 ObReferenceObject(vol->devobj);
                 break;
@@ -909,8 +944,14 @@ void wl_close_all(bool force) {
 
         unlock_list();
 
-        if (!vol)
+        if (empty)
             break;
+
+        if (!vol) {
+            sleep_ms(100);
+            waits++;
+            continue;
+        }
 
         {
             PDEVICE_OBJECT devobj = vol->devobj;
@@ -921,20 +962,8 @@ void wl_close_all(bool force) {
 
         if (!NT_SUCCESS(Status) && !force)
             break;
-    }
 
-    // Wait for teardowns started by others, i.e. PnP work items.
-    for (int i = 0; i < 300; i++) {
-        bool empty;
-
-        lock_list_shared();
-        empty = IsListEmpty(&wl.volumes);
-        unlock_list();
-
-        if (empty)
-            break;
-
-        sleep_ms(100);
+        waits = 0;
     }
 }
 
@@ -1689,23 +1718,29 @@ static void log_opened(const wl_volume* vol) {
 static NTSTATUS finish_open(wl_volume* vol, winluks_open_reply* reply) {
     PDEVICE_OBJECT devobj = vol->devobj;
     NTSTATUS Status, undone;
+    bool torn_down = false;
 
     devobj->Flags &= ~DO_DEVICE_INITIALIZING;
 
     Status = announce_volume(vol);
     if (NT_SUCCESS(Status)) {
-        log_opened(vol);
+        if (InterlockedCompareExchange(&vol->state, 0, 0) == WINLUKS_STATE_DEAD) {
+            Status = STATUS_DEVICE_REMOVED;
+            torn_down = true;
+        } else {
+            log_opened(vol);
 
-        RtlZeroMemory(reply, sizeof(winluks_open_reply));
-        reply->volume_number = vol->number;
-        reply->sector_size = vol->sector_size;
-        reply->length = vol->length;
-        RtlCopyMemory(reply->device_name, vol->devname.Buffer, vol->devname.Length);
+            RtlZeroMemory(reply, sizeof(winluks_open_reply));
+            reply->volume_number = vol->number;
+            reply->sector_size = vol->sector_size;
+            reply->length = vol->length;
+            RtlCopyMemory(reply->device_name, vol->devname.Buffer, vol->devname.Length);
+        }
     }
 
     ExReleaseRundownProtection(&vol->rundown);
 
-    if (!NT_SUCCESS(Status)) {
+    if (!NT_SUCCESS(Status) && !torn_down) {
         // nothing is mounted yet, so a forced teardown can't fail, and vol is no longer valid after
         // this
         undone = wl_teardown(vol, true, false, false);

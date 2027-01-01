@@ -244,6 +244,7 @@ typedef struct {
     volatile LONG next_number;  // last volume number used since the system was started, see boot_state in main.c
     HANDLE state_key;           // volatile registry key which keeps next_number when the driver is loaded again
     EX_RUNDOWN_REF ctl_rundown; // held by control IOCTLs in progress
+    EX_RUNDOWN_REF work_rundown; // held by PnP callbacks and async work items in progress
     bool hw_aes;
     LONG selftest;              // WL_SELFTEST_*, only changed with selftest_lock held
     FAST_MUTEX selftest_lock;

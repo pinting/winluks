@@ -1357,7 +1357,7 @@ static NTSTATUS query_seek_penalty(wl_volume* vol, PIRP Irp) {
     d.Size = sizeof(d);
     d.IncursSeekPenalty = !vol->lower_no_seek_penalty;
 
-    return answer(Irp, &d, sizeof(d));
+    return answer_descriptor(Irp, &d, sizeof(d));
 }
 
 static NTSTATUS query_trim(wl_volume* vol, PIRP Irp) {
@@ -1368,7 +1368,7 @@ static NTSTATUS query_trim(wl_volume* vol, PIRP Irp) {
     d.Size = sizeof(d);
     d.TrimEnabled = vol->discards && vol->lower_trim && !vol->readonly;
 
-    return answer(Irp, &d, sizeof(d));
+    return answer_descriptor(Irp, &d, sizeof(d));
 }
 
 static bool is_known_property(const wl_volume* vol, STORAGE_PROPERTY_ID id) {
@@ -1560,6 +1560,7 @@ static NTSTATUS answer_mountdev(PIRP Irp, const void* data, USHORT len, ULONG fi
     if (room < fixed)
         return wl_complete(Irp, STATUS_INVALID_PARAMETER, 0);
 
+    RtlZeroMemory(out, fixed);
     *(USHORT*)out = len;
 
     if (room < offset + len)
@@ -1842,8 +1843,8 @@ static NTSTATUS query_target_relation(wl_volume* vol, PIRP Irp) {
     return Status;
 }
 
-// If a direct open has any of these, it's a program using the raw volume.
-#define DATA_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)
+// If a direct open has any of these granted, it's a program using the raw volume.
+#define DATA_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_READ | GENERIC_WRITE | GENERIC_ALL)
 // FsContext2 of the file objects that were opened directly, with and without this access
 #define WL_DATA_OPEN 0x574c4430
 #define WL_OPEN 0x574c4431
@@ -1871,7 +1872,10 @@ NTSTATUS wl_volume_dispatch(wl_volume* vol, PIRP Irp) {
              * for attributes. Mark this in the file object, which belongs to us rather than a
              * filesystem, and count it until its cleanup. */
             if (IrpSp->FileObject) {
-                bool data = sc && (sc->DesiredAccess & DATA_ACCESS);
+                ACCESS_MASK access = sc && sc->AccessState
+                    ? (sc->AccessState->PreviouslyGrantedAccess | sc->AccessState->RemainingDesiredAccess)
+                    : (sc ? sc->DesiredAccess : 0);
+                bool data = (access & DATA_ACCESS) != 0;
 
                 IrpSp->FileObject->FsContext2 = (PVOID)(ULONG_PTR)(data ? WL_DATA_OPEN : WL_OPEN);
                 if (data)

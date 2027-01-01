@@ -145,6 +145,8 @@ static void __stdcall close_routine(PDEVICE_OBJECT DeviceObject, PVOID context) 
         }
         ExReleaseFastMutex(&close_lock);
     } while (again);
+
+    ExReleaseRundownProtection(&wl.work_rundown);
 }
 
 _Function_class_(CALLBACK_FUNCTION)
@@ -187,10 +189,11 @@ static void __stdcall power_callback(PVOID context, PVOID arg1, PVOID arg2) {
 
     // make sure that close_done only gets set by a run that starts after this
     ExAcquireFastMutex(&close_lock);
-    KeClearEvent(&close_done);
-    if (close_running)
+    if (close_running) {
+        KeClearEvent(&close_done);
         close_again = true;
-    else {
+    } else if (ExAcquireRundownProtection(&wl.work_rundown)) {
+        KeClearEvent(&close_done);
         close_running = true;
         IoQueueWorkItem(close_work, close_routine, DelayedWorkQueue, NULL);
     }
@@ -242,8 +245,6 @@ fail:
 }
 
 void wl_power_uninit(void) {
-    LARGE_INTEGER timeout;
-
     if (cb_reg) {
         ExUnregisterCallback(cb_reg);
         cb_reg = NULL;
@@ -254,9 +255,11 @@ void wl_power_uninit(void) {
         cb_obj = NULL;
     }
 
-    // a close started by the callback might still be in progress
-    timeout.QuadPart = -(LONGLONG)CLOSE_TIMEOUT_S * 10000000;
-    KeWaitForSingleObject(&close_done, Executive, KernelMode, false, &timeout);
+    // a close started by the callback might still be in progress; wait until it has finished
+    // releasing close_lock
+    KeWaitForSingleObject(&close_done, Executive, KernelMode, false, NULL);
+    ExAcquireFastMutex(&close_lock);
+    ExReleaseFastMutex(&close_lock);
 
     if (close_work) {
         IoFreeWorkItem(close_work);

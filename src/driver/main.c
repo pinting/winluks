@@ -66,17 +66,16 @@ void wl_log(const char* fmt, ...) {
 
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "winluks: %.*s", n, line);
 
-    if (!log_buf)
-        return;
-
     KeAcquireSpinLock(&log_lock, &irql);
 
-    for (int i = 0; i < n; i++) {
-        log_buf[log_pos++] = line[i];
+    if (log_buf) {
+        for (int i = 0; i < n; i++) {
+            log_buf[log_pos++] = line[i];
 
-        if (log_pos == WL_LOG_SIZE) {
-            log_pos = 0;
-            log_wrapped = true;
+            if (log_pos == WL_LOG_SIZE) {
+                log_pos = 0;
+                log_wrapped = true;
+            }
         }
     }
 
@@ -88,6 +87,11 @@ static ULONG log_copy(char* out, ULONG outlen) {
     ULONG done = 0, start, total;
 
     KeAcquireSpinLock(&log_lock, &irql);
+
+    if (!log_buf) {
+        KeReleaseSpinLock(&log_lock, irql);
+        return 0;
+    }
 
     total = log_wrapped ? WL_LOG_SIZE : log_pos;
     start = log_wrapped ? log_pos : 0;
@@ -311,6 +315,9 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
 
     wl_power_uninit();
 
+    // wait for any PnP callbacks, surprise-removal teardowns, or notification unregistrations
+    ExWaitForRundownProtectionRelease(&wl.work_rundown);
+
     IoUnregisterShutdownNotification(wl.ctldev);
     IoDeleteSymbolicLink(&wl.link_name);
     IoDeleteDevice(wl.ctldev);
@@ -330,9 +337,17 @@ static void __stdcall wl_unload(PDRIVER_OBJECT DriverObject) {
 
     boot_state_close();
 
-    if (log_buf) {
-        ExFreePoolWithTag(log_buf, WL_TAG);
+    {
+        KIRQL irql;
+        char* old;
+
+        KeAcquireSpinLock(&log_lock, &irql);
+        old = log_buf;
         log_buf = NULL;
+        KeReleaseSpinLock(&log_lock, irql);
+
+        if (old)
+            ExFreePoolWithTag(old, WL_TAG);
     }
 }
 
@@ -415,6 +430,7 @@ NTSTATUS __stdcall DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Regi
     wl.unload = wl_unload;
     InitializeListHead(&wl.volumes);
     ExInitializeRundownProtection(&wl.ctl_rundown);
+    ExInitializeRundownProtection(&wl.work_rundown);
 
     KeInitializeSpinLock(&log_lock);
     log_buf = ExAllocatePoolWithTag(NonPagedPoolNx, WL_LOG_SIZE, WL_TAG);

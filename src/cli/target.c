@@ -328,11 +328,13 @@ static void describe_contents(target* t) {
         WideCharToMultiByte(CP_UTF8, 0, fs, -1, fs8, sizeof(fs8), NULL, NULL);
         label8[sizeof(label8) - 1] = fs8[sizeof(fs8) - 1] = 0;
         snprintf(t->contents, sizeof(t->contents), label8[0] ? "the %s volume \"%s\"" : "%s", fs8, label8);
-    } else if (!read_start(t, size))
+    } else if (size == 0)
+        strcpy(t->contents, "nothing (0 bytes)");
+    else if (!read_start(t, size))
         strcpy(t->contents, "something that can't be read");
-    else if (!memcmp(t->buffer, "LUKS\xba\xbe", 6))
+    else if (size >= 6 && !memcmp(t->buffer, "LUKS\xba\xbe", 6))
         strcpy(t->contents, "a LUKS container");
-    else if (t->buffer[0] || memcmp(t->buffer, t->buffer + 1, size - 1))
+    else if (t->buffer[0] || (size > 1 && memcmp(t->buffer, t->buffer + 1, size - 1)))
         strcpy(t->contents, "data that Windows doesn't recognize");
     else
         strcpy(t->contents, "only zeros at its start, so it's probably empty");
